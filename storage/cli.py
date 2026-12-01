@@ -16,11 +16,13 @@ Commands:
 Config lives in the git-ignored ``datacli.toml`` (see ``storage/backends.py``
 for the [sync] keys) and is editable via ``config set sync-*``.
 
-Roots (since 2026-10-01): the eodhd data root is always synced; the ``macro``
-and ``finra`` roots are synced too when they exist, each as its own unit with
-its own manifest and its own remote folder next to ``remote_root`` (so
-``datacli/eodhd`` is joined by ``datacli/macro`` and ``datacli/finra``; the
-``local`` backend uses sibling directories of ``local_dest`` the same way).
+Roots: the eodhd data root is always synced; the sibling roots in
+``SIBLING_ROOTS`` (``macro``, ``finra``, ``borrow``, ``registers``, and since
+2026-12-01 ``sec``, ``positioning``, ``alpaca``, ``linkage``) are synced too
+when they exist, each as its own unit with its own manifest and its own remote
+folder next to ``remote_root`` (so ``datacli/eodhd`` is joined by
+``datacli/macro``, ``datacli/finra``, ...; the ``local`` backend uses sibling
+directories of ``local_dest`` the same way).
 
 Push semantics (after the 2026-09-11 incident):
 
@@ -106,7 +108,18 @@ class SyncUnit:
     manifest_path: Path
 
 
-SIBLING_SOURCES = ("macro", "finra", "borrow", "registers")
+# source -> (module, function) giving its configured root; each is synced when its root exists
+SIBLING_ROOTS = {
+    "macro": ("macro.config", "macro_root"),
+    "finra": ("finra.config", "finra_root"),
+    "borrow": ("borrow.config", "borrow_root"),
+    "registers": ("registers.config", "registers_root"),
+    "sec": ("sec.config", "sec_root"),
+    "positioning": ("positioning.config", "positioning_root"),
+    "alpaca": ("alpaca.config", "alpaca_root"),
+    "linkage": ("linkage.config", "linkage_root"),
+}
+SIBLING_SOURCES = tuple(SIBLING_ROOTS)
 
 
 def _sibling_settings(settings: dict, name: str) -> dict:
@@ -121,26 +134,15 @@ def _sibling_settings(settings: dict, name: str) -> dict:
 
 def _sibling_root(name: str) -> Path | None:
     """The configured root of a sibling source, or ``None`` if it cannot be resolved."""
+    if name not in SIBLING_ROOTS:
+        return None
+    module_name, function = SIBLING_ROOTS[name]
     try:
-        if name == "macro":
-            from macro.config import macro_root
+        import importlib
 
-            return macro_root()
-        if name == "finra":
-            from finra.config import finra_root
-
-            return finra_root()
-        if name == "borrow":
-            from borrow.config import borrow_root
-
-            return borrow_root()
-        if name == "registers":
-            from registers.config import registers_root
-
-            return registers_root()
+        return Path(getattr(importlib.import_module(module_name), function)())
     except Exception:  # an optional source must never break the backup
         return None
-    return None
 
 
 def _units() -> list[SyncUnit]:
@@ -794,8 +796,9 @@ def top_help() -> str:
         "  push       Upload new/changed files (dry-run unless --run)\n"
         "  reconcile  Rebuild the manifest from the backend; list duplicate copies\n"
         "  login      Sign in to the configured backend / show the account\n\n"
-        "Roots: the eodhd data root, plus the macro and finra roots when present,\n"
-        "each to its own folder next to remote_root (datacli/macro, datacli/finra).\n\n"
+        "Roots: the eodhd data root, plus the macro, finra, borrow, registers, sec,\n"
+        "positioning, alpaca and linkage roots when present, each to its own folder\n"
+        "next to remote_root (datacli/macro, datacli/finra, ...).\n\n"
         "Config (git-ignored datacli.toml, edit via `config set`):\n"
         "  sync-backend         gdrive | local\n"
         "  sync-remote-root     Drive folder path (default: datacli/eodhd)\n"

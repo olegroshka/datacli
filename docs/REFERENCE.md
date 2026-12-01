@@ -527,11 +527,22 @@ Two backends: **Google Drive** (needs the `sync` extra and a one-time OAuth
 client, see [`storage/GDRIVE_SETUP.md`](../storage/GDRIVE_SETUP.md)) or a **local
 directory** (no setup).
 
-It covers the eodhd data root and, when they exist, the `macro` and `finra`
-roots as separate units: each keeps its own manifest under its `.sync/` and
-goes to its own folder next to `remote_root` (`datacli/macro`, `datacli/finra`;
-the `local` backend uses siblings of `local_dest`). `status`, `push` and
+It covers the eodhd data root and, when they exist, the `macro`, `finra`,
+`borrow`, `registers`, `sec`, `positioning`, `alpaca` and `linkage` roots as
+separate units: each keeps its own manifest under its `.sync/` and goes to its
+own folder next to `remote_root` (`datacli/macro`, `datacli/finra`, ...; the
+`local` backend uses siblings of `local_dest`). `status`, `push` and
 `reconcile` report every unit; the exit code is the worst of them.
+
+The 05:00 daily job pushes twice: right after the EODHD refresh, so a failing
+Alpaca step cannot hold the prices back, and again after `fix-prices`, the
+Alpaca auctions and linkage, so those reach Drive the same morning. The 23:30
+FINRA job has no push of its own; its output goes up with the 05:00 push.
+
+The push reads the sibling roots without claiming their scheduler locks (its
+claims predate the siblings; changing them would invalidate every job holding
+a `sync push` step until it is re-enabled). The jobs that write them do not
+overlap the pushes in time.
 
 ```powershell
 uv sync --extra sync                                   # Drive backend only

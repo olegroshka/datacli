@@ -1,4 +1,4 @@
-"""``sync`` over several roots: eodhd always, macro / finra when present, each its own unit."""
+"""``sync`` over several roots: eodhd always, each sibling root when present, each its own unit."""
 
 from __future__ import annotations
 
@@ -82,6 +82,23 @@ def test_units_skip_missing_siblings(
     finra = units[1]
     assert finra.manifest_path == finra.root / ".sync" / "local.json"
     assert Path(finra.settings["local_dest"]) == tmp_path / "backup" / "finra"
+
+
+def test_every_sibling_root_next_to_eodhd_is_its_own_unit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _roots(tmp_path, monkeypatch, finra=True)
+    for name in ("borrow", "registers", "sec", "positioning", "alpaca", "linkage"):
+        monkeypatch.delenv(f"DATACLI_{name.upper()}_ROOT", raising=False)
+        (tmp_path / "raw" / name).mkdir()
+    units = sync_cli._units()
+    assert [u.name for u in units] == [
+        "eodhd", "finra", "borrow", "registers", "sec", "positioning", "alpaca", "linkage"
+    ]
+    for unit in units[1:]:
+        assert unit.root == tmp_path / "raw" / unit.name
+        assert unit.manifest_path == unit.root / ".sync" / "local.json"
+        assert Path(unit.settings["local_dest"]) == tmp_path / "backup" / unit.name
 
 
 def test_status_and_push_cover_every_unit(
