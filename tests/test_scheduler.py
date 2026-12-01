@@ -154,6 +154,13 @@ def test_registry_matches_admitted_inventory_and_rejects_forbidden(
         registry.validate("registers", "fetch", ["--ansp", "--market", "uk", "--run"], context)
     with pytest.raises(CommandValidationError, match="--wayback requires --ansp"):
         registry.validate("registers", "fetch", ["--wayback", "--run"], context)
+    # an interactive acceptance of a large revision takes the same lock as a scheduled fetch
+    registry.validate("registers", "fetch", ["--market", "se", "--accept-withdrawals", "--run"], context)
+    with pytest.raises(CommandValidationError, match="short registers only"):
+        registry.validate("registers", "fetch", ["--holdings", "--accept-withdrawals", "--run"], context)
+    registry.validate("registers", "fetch", ["--holdings", "--from-dir", "C:/exports", "--run"], context)
+    with pytest.raises(CommandValidationError, match="--from-dir needs --holdings"):
+        registry.validate("registers", "fetch", ["--from-dir", "C:/exports", "--run"], context)
     command = registry.validate("eodhd", "refresh", ["--fast", "--run"], context)
     assert command.spec.mutation and command.spec.network
     assert any(claim.mode == "exclusive" for claim in command.spec.resources)

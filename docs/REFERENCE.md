@@ -410,15 +410,20 @@ eodhd> lab agents · lab skills · lab config     # roster · playbooks · model
 - **Registers (FCA, AMF)** — `registers fetch --run` downloads each market's published
   history file (the FCA's `short-positions-daily-update.xlsx`, frozen since 2026-07-11;
   the AMF's CSV named by the data.gouv.fr dataset API each day), parses it strictly and
-  replaces `<registers root>/<market>/history.parquet` when the file changed, keeping the
-  previous generation and refusing a file with fewer rows. Finanstilsynet's API serves a
+  replaces `<registers root>/<market>/history.parquet` when the published rows changed,
+  keeping the previous generation. The regulators revise their files, so a stored row the
+  new file no longer carries is kept, marked `withdrawn_on` (the weekday after the fetch
+  that first found it missing); a file withdrawing more than max(50, 1%) of the stored rows
+  is refused as a likely broken download unless `--accept-withdrawals`; downloads are
+  retried twice on a transient failure. Finanstilsynet's API serves a
   rolling two-year window, so the Norwegian store accumulates instead: each fetch adds the
   rows it has not seen and keeps those that fell out of the window (`WINDOWED_MARKETS`;
   `state.json` records `window_rows`). `short_register(market, holder,
   holder_lei, issuer, isin, net_short_pct, position_date, published_from, published_to,
-  file_date)`: one row per published position change, percent of the share capital, `0.0`
-  where a position fell below the 0.5 percent threshold; a reader on day `d` uses
-  `published_from <= d`; a holder's row stands until the holder's next row for the ISIN.
+  file_date, withdrawn_on)`: one row per published position change, percent of the share
+  capital, `0.0` where a position fell below the 0.5 percent threshold; a reader on day `d`
+  uses `published_from <= d` and `withdrawn_on` missing or after `d`; a holder's row stands
+  until the holder's next row for the ISIN.
 - **FCA aggregate vintages (`uk_ansp`)** — `registers fetch --ansp --run` retrieves the FCA's
   post-13-July-2026 files from the origin (a cache-busting query: the FCA's CDN serves copies up to
   14 days old and ignores `Cache-Control: no-cache`): the current and historic aggregated-net-short-
@@ -436,7 +441,9 @@ eodhd> lab agents · lab skills · lab config     # roster · playbooks · model
   the close on the position date) and writes `<positioning root>/registers/<market>/funds.parquet`
   (one row per visible register row with its ladder state) and `issuers.parquet` (the daily
   point-in-time issuer panel: visible holders, summed percent, flow, entries, exits, the
-  percent-weighted FIFO age and short profit, the price factors). `scripts/register_eval.py`
+  percent-weighted FIFO age and short profit, the price factors). A withdrawn row counts
+  while it was published; on its withdrawal day the holder's position is restated (a
+  `restated` fund row, no flow). `scripts/register_eval.py`
   runs EVAL-004 on it, and `--market eu` EVAL-005 on the pooled live registers with the
   out-of-sample ledger. Prices come from the register lanes (`eodhd/register_lanes.py`):
   `uk_domestic` and `fr_domestic` through their own scripts, `nl_domestic`, `se_domestic`,

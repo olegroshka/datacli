@@ -106,3 +106,41 @@ def test_issuer_panel_counts_visible_holders_point_in_time_and_marks_age_and_pro
     assert gb2.index[0] == pd.Timestamp("2024-01-31") and gb2["n_holders"].iloc[-1] == 1
     assert list(panel.columns) == list(rl.PANEL_COLUMNS)
     assert rl.issuer_panel(funds.iloc[0:0], DATES, {}).empty
+
+
+def test_withdrawn_rows_are_visible_until_withdrawn_and_the_position_is_restated_then() -> None:
+    reg = _register(
+        [
+            ("A", "GB1", 0.6, "2024-01-10", "2024-01-11"),
+            ("A", "GB1", 1.0, "2024-01-17", "2024-01-18"),
+            ("A", "GB1", 1.2, "2024-01-18", "2024-01-19"),  # withdrawn on the 24th
+            ("A", "GB1", 1.1, "2024-01-19", "2024-01-22"),  # withdrawn on the 24th
+            ("A", "GB1", 0.8, "2024-01-23", "2024-01-24"),
+            ("B", "GB1", 0.7, "2024-01-15", "2024-01-16"),
+            ("C", "GB1", 0.9, "2024-01-12", "2024-01-15"),  # C's only row, withdrawn on the 22nd
+        ]
+    )
+    reg["withdrawn_on"] = [None, None, "2024-01-24", "2024-01-24", None, None, "2024-01-22"]
+    rows = rl.prepare_rows(reg)
+    a = rows[rows["holder"] == "A"]
+    assert a.groupby("vintage")["net_short_pct"].apply(list).to_dict() == {0: [0.6, 1.0, 1.2, 1.1, 0.8], 1: [0.6, 1.0, 0.8]}
+    assert int(rows["vintage_to"].isna().sum()) == 4  # the rows the regulator still publishes: A's three and B's
+    funds = rl.fund_ladders(rows, {"GB1": CLOSES})
+    fa = funds[funds["holder"] == "A"]
+    assert fa["pct"].tolist() == [0.6, 1.0, 1.2, 1.1, 1.0, 0.8] and fa["restated"].tolist() == [False] * 4 + [True, False]
+    assert fa["visible_from"].dt.strftime("%m-%d").tolist() == ["01-11", "01-18", "01-19", "01-22", "01-24", "01-24"]
+    # after the withdrawal the 0.8 row follows the 1.0 row: the withdrawn rows are not part of that vintage's ladder
+    assert fa["flow"].tolist() == pytest.approx([0.0, 0.4, 0.2, -0.1, 0.0, -0.2])
+    assert fa["withdrawn_on"].notna().tolist() == [False, False, True, True, False, False]
+    fc = funds[funds["holder"] == "C"]
+    assert fc["restated"].tolist() == [False, True] and fc["inventory"].tolist() == [0.9, 0.0]
+    panel = rl.issuer_panel(funds, DATES, {"GB1": CLOSES}).set_index("date")
+    assert panel.loc["2024-01-19", "level"] == pytest.approx(1.2 + 0.7 + 0.9)  # the withdrawn rows count while published
+    assert panel.loc["2024-01-22", "n_holders"] == 2 and panel.loc["2024-01-22", "exits"] == 1  # C restated away
+    assert panel.loc["2024-01-22", "level"] == pytest.approx(1.1 + 0.7) and panel.loc["2024-01-22", "flow"] == pytest.approx(-0.1)
+    assert panel.loc["2024-01-23", "level"] == pytest.approx(1.1 + 0.7)
+    # the 24th: A restated to 1.0 (no flow), then its 0.8 row (flow -0.2 from 1.0)
+    assert panel.loc["2024-01-24", "level"] == pytest.approx(0.8 + 0.7) and panel.loc["2024-01-24", "flow"] == pytest.approx(-0.2)
+    # a pair without a withdrawal comes out as it would on its own
+    alone = rl.fund_ladders(rl.prepare_rows(reg[reg["holder"] == "B"].drop(columns=["withdrawn_on"])), {"GB1": CLOSES})
+    pd.testing.assert_frame_equal(funds[funds["holder"] == "B"].reset_index(drop=True), alone)

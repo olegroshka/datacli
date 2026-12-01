@@ -40,8 +40,11 @@ COMMANDS: dict[str, Command] = {
             "2026-07-11; fr: the AMF CSV named by the data.gouv.fr API; nl, se, no, ie, de:\n"
             "the AFM, Finansinspektionen, Finanstilsynet, Central Bank of Ireland and\n"
             "Bundesanzeiger files), parse them strictly,\n"
-            "and replace the stored history when the file changed. A file with fewer rows\n"
-            "than the stored one is refused. WITHOUT --run nothing is written.\n"
+            "and store the history when the published rows changed. A stored row the new\n"
+            "file no longer carries is kept, marked withdrawn_on; a file that withdraws more\n"
+            "than max(50, 1%) of the stored rows is refused as a likely broken file unless\n"
+            "--accept-withdrawals. A transient download failure is retried twice.\n"
+            "WITHOUT --run nothing is written.\n"
             "With --ansp: the FCA's aggregated net short position files (the post-13-July-2026\n"
             "regime: current and historic CSVs, workbook, reportable shares list, the frozen\n"
             "per-holder workbook) are archived as vintages under uk_ansp/: every distinct\n"
@@ -50,6 +53,7 @@ COMMANDS: dict[str, Command] = {
             (
                 Flag("--run", "store the histories (default is a dry run)"),
                 Flag("--market", "one market only: uk, fr, nl, se, no, ie or de (default: all)", metavar="MARKET"),
+                Flag("--accept-withdrawals", "store a file even when it withdraws more stored rows than a correction does (they are kept, marked withdrawn)"),
                 Flag("--holdings", "the long-side registers instead (nl: the AFM's holdings and capital exports; de: BaFin's snapshot), accumulated, never shrinking"),
                 Flag("--from-dir", "with --holdings: read saved exports from DIR instead of fetching (seeding; the file's date is its modification date)", metavar="DIR"),
                 Flag("--ansp", "the FCA aggregated-net-short-position files archived as vintages (uk_ansp/): every distinct version kept, every retrieval logged"),
@@ -95,7 +99,7 @@ def _args(command: str, argv: list[str]) -> tuple[dict[str, Any], list[str], int
     return ct.parse_or_exit(COMMANDS[command], argv, console=_render.make_console())
 
 
-def refresh_market(market: str, root, *, run: bool) -> common.FetchReport:
+def refresh_market(market: str, root, *, run: bool, accept_withdrawals: bool = False) -> common.FetchReport:
     fetch, parse = FETCHERS[market]
     holder: dict[str, str] = {}
 
@@ -105,7 +109,13 @@ def refresh_market(market: str, root, *, run: bool) -> common.FetchReport:
         return data, source
 
     return common.refresh(market, _fetch, lambda data: parse(data, holder.get("source", "")), root, run=run,
-                          accumulate=market in common.WINDOWED_MARKETS)
+                          accumulate=market in common.WINDOWED_MARKETS, accept_withdrawals=accept_withdrawals)
+
+
+def _outcome_text(report: common.FetchReport) -> str:
+    """What the fetch did, with the window, withdrawals and retries the detail records."""
+    notes = [part for part in report.detail.split("; ")[1:] if not part.startswith("replaced the stored file")]
+    return report.outcome + (f" ({'; '.join(notes)})" if notes else "")
 
 
 def cmd_status(argv: list[str]) -> int:
@@ -233,21 +243,33 @@ def cmd_fetch(argv: list[str]) -> int:
     verb = "fetched" if run else "plan (dry run)"
     console.print(Text(f"registers {'holdings ' if long_side else ''}{verb}: {root}", style="bold"))
     failed = False
+    accept = "--accept-withdrawals" in flags
+    if accept and long_side:
+        console.print(Text("--accept-withdrawals applies to the short registers, not --holdings", style="red"))
+        return 2
     for m in markets:
-        report = refresh_holdings_market(m, root, run=run, from_dir=str(from_dir) if from_dir else None) if long_side else refresh_market(m, root, run=run)
-        if report.outcome == "failed":
-            console.print(Text(f"  {m:<3} failed           {report.detail}", style="red"))
+        result: common.FetchReport | holdings.HoldingsReport
+        if long_side:
+            result = refresh_holdings_market(m, root, run=run, from_dir=str(from_dir) if from_dir else None)
+        else:
+            result = refresh_market(m, root, run=run, accept_withdrawals=accept)
+        if result.outcome == "failed":
+            console.print(Text(f"  {m:<3} failed           {result.detail}", style="red"))
             failed = True
             continue
-        assert report.file_date is not None
-        line = f"  {m:<3} file dated {report.file_date.isoformat()}, {_render.fmt_int(report.rows)} rows: "
-        if report.outcome == "unchanged":
-            console.print(line + "already stored with this content")
-        elif report.outcome == "planned":
-            console.print(Text(line + "nothing written -- add --run to store it", style="dim"))
+        assert result.file_date is not None
+        line = f"  {m:<3} file dated {result.file_date.isoformat()}, {_render.fmt_int(result.rows)} rows: "
+        short = isinstance(result, common.FetchReport)
+        if result.outcome == "unchanged":
+            console.print(line + (result.detail if short and result.detail else "already stored with this content"))
+        elif result.outcome == "planned":
+            notes = _outcome_text(result).removeprefix("planned") if isinstance(result, common.FetchReport) else ""
+            console.print(Text(line + "nothing written -- add --run to store it" + notes, style="dim"))
+        elif isinstance(result, common.FetchReport):
+            console.print(line + _outcome_text(result))
         else:
-            window = report.detail.split("; ", 1)[1] if "; window" in report.detail else ""
-            console.print(line + report.outcome + (f" ({window})" if window else ""))
+            window = result.detail.split("; ", 1)[1] if "; window" in result.detail else ""
+            console.print(line + result.outcome + (f" ({window})" if window else ""))
     if failed:
         return 1
     if all(True for _ in markets) and not run:

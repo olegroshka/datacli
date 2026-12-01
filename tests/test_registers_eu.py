@@ -172,15 +172,16 @@ NO_JSON_LATER = b"""[
 ]"""
 
 
-def test_refresh_accumulates_a_rolling_window_instead_of_refusing_the_shrunk_file(tmp_path: Path) -> None:
+def test_refresh_accumulates_a_rolling_window_instead_of_withdrawing_what_left_it(tmp_path: Path) -> None:
     clock = lambda: dt.datetime(2026, 10, 4, tzinfo=dt.timezone.utc)  # noqa: E731
     first = common.refresh("no", lambda: ({"api": NO_JSON}, "api"), eu.parse_no, tmp_path, run=True, now=clock, accumulate=True)
     assert first.outcome == "stored" and first.rows == 4
     # the window moved: the 2026-09-01 event fell out, so B LP's opening and closing are no longer served, and a new event arrived
     alone = eu.parse_no({"api": NO_JSON_LATER})
     assert len(alone.rows) == 3 and "B LP" not in set(alone.rows["holder"])
-    refused = common.refresh("no", lambda: ({"api": NO_JSON_LATER}, "api"), eu.parse_no, tmp_path, run=True, now=clock)
-    assert refused.outcome == "failed" and "must not shrink" in refused.detail
+    # as a whole-history file the window's move would read as two withdrawals
+    whole = common.refresh("no", lambda: ({"api": NO_JSON_LATER}, "api"), eu.parse_no, tmp_path, run=False, now=clock)
+    assert whole.outcome == "planned" and whole.withdrawn == 2
     planned = common.refresh("no", lambda: ({"api": NO_JSON_LATER}, "api"), eu.parse_no, tmp_path, run=False, now=clock, accumulate=True)
     assert planned.outcome == "planned" and planned.rows == 5 and len(common.store(tmp_path, "no").read()) == 4
     second = common.refresh("no", lambda: ({"api": NO_JSON_LATER}, "api"), eu.parse_no, tmp_path, run=True, now=clock, accumulate=True)

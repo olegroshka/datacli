@@ -2,9 +2,11 @@
 
 - ``short_register`` -- every published position change of every stored
   market, the canonical columns of :mod:`registers.common`. A reader on day
-  ``d`` sees a row when ``published_from <= d``; a row is the holder's
-  position on ``position_date``, in percent of the share capital, and stays
-  the holder's position until the holder's next row for the ISIN.
+  ``d`` sees a row when ``published_from <= d`` and ``withdrawn_on`` is
+  missing or after ``d`` (a row the regulator later dropped is kept, marked
+  ``withdrawn_on``); a row is the holder's position on ``position_date``, in
+  percent of the share capital, and stays the holder's position until the
+  holder's next row for the ISIN.
 - ``short_register_state`` -- one row per market from the state sidecars.
 
 Best-effort: the views appear only once a history exists. Idempotent.
@@ -16,11 +18,14 @@ import json
 from pathlib import Path
 from typing import Any
 
+import pyarrow.parquet as pq
+
 from registers import common
 from registers.config import registers_root
 
 VIEW = "short_register"
 STATE_VIEW = "short_register_state"
+_DUCK_TYPES = {"string": "VARCHAR", "double": "DOUBLE", "date32[day]": "DATE"}
 
 
 def register(con: Any, *, root: Path | None = None) -> dict[str, bool]:
@@ -29,8 +34,17 @@ def register(con: Any, *, root: Path | None = None) -> dict[str, bool]:
     present = [s for s in stores if s.exists()]
     if not present:
         return {VIEW: False}
-    files = ", ".join(f"'{s.path.as_posix()}'" for s in present)
-    con.execute(f"CREATE OR REPLACE VIEW {VIEW} AS SELECT * FROM read_parquet([{files}], union_by_name=true)")
+    # one SELECT per market over the canonical columns: a history stored before a column existed
+    # (withdrawn_on) reads it as NULL, so the view's columns do not depend on which files were rewritten
+    selects = []
+    for s in present:
+        names = set(pq.read_schema(s.path).names)
+        columns = ", ".join(
+            name if name in names else f"CAST(NULL AS {_DUCK_TYPES[str(common.SCHEMA.field(name).type)]}) AS {name}"
+            for name in common.COLUMNS
+        )
+        selects.append(f"SELECT {columns} FROM read_parquet('{s.path.as_posix()}')")
+    con.execute(f"CREATE OR REPLACE VIEW {VIEW} AS " + " UNION ALL ".join(selects))
     rows = []
     for s in present:
         state = s.load_state()
@@ -50,11 +64,13 @@ def schema_snippet() -> str:
     return "\n".join(
         [
             "Register views (public net short position registers, per holder):",
-            f"- {VIEW}(market, holder, holder_lei, issuer, isin, net_short_pct, position_date, published_from, published_to, file_date)",
+            f"- {VIEW}(market, holder, holder_lei, issuer, isin, net_short_pct, position_date, published_from, published_to, file_date, withdrawn_on)",
             "  [market uk = FCA (history 2012-10 to 2026-07-09, frozen), fr = AMF, nl = AFM, se = FI (from 2010),",
             "  no = Finanstilsynet (from 2024-10), ie = CBI, de = Bundesanzeiger (live); net_short_pct in percent of",
-            "  the share capital, 0.0 = fell below the 0.5 percent publication threshold; visible from published_from;",
-            "  a holder's row stands until the holder's next row for the ISIN; join isin to issuer_map for a ticker]",
+            "  the share capital, 0.0 = fell below the 0.5 percent publication threshold; visible from published_from",
+            "  until withdrawn_on (set only on a row the regulator later dropped; filter withdrawn_on IS NULL for the",
+            "  regulator's current file); a holder's row stands until the holder's next row for the ISIN;",
+            "  join isin to issuer_map for a ticker]",
             f"- {STATE_VIEW}(market, file_date, rows, fetched_at, source, detail)",
         ]
     )

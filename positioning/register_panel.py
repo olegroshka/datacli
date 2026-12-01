@@ -119,7 +119,7 @@ def build(con: Any, root: Path, market: str) -> PanelReport:
     panel.to_parquet(directory / "issuers.parquet", index=False)
     pairs = rows.groupby(["holder", "isin"]).ngroups
     return PanelReport(
-        market=market, directory=directory, register_rows=len(rows), pairs=pairs,
+        market=market, directory=directory, register_rows=int(rows["vintage_to"].isna().sum()), pairs=pairs,
         pairs_priced=funds.groupby(["holder", "isin"]).ngroups if not funds.empty else 0,
         fund_rows=len(funds), issuers=int(panel["isin"].nunique()) if not panel.empty else 0, panel_rows=len(panel),
         first_date=str(panel["date"].min().date()) if not panel.empty else "", last_date=str(panel["date"].max().date()) if not panel.empty else "",

@@ -697,7 +697,9 @@ class CommandRegistry:
             options = {}
         elif identity == "registers fetch":
             positionals, options = _parse_known_options(
-                argv, boolean={"--run", "--holdings", "--ansp", "--wayback"}, scalar={"--market"}
+                argv,
+                boolean={"--run", "--holdings", "--ansp", "--wayback", "--accept-withdrawals"},
+                scalar={"--market", "--from-dir"},
             )
             if positionals:
                 raise CommandValidationError("registers fetch takes flags only")
@@ -705,6 +707,10 @@ class CommandRegistry:
                 raise CommandValidationError("registers fetch --wayback requires --ansp")
             if "--ansp" in options and ("--market" in options or "--holdings" in options):
                 raise CommandValidationError("registers fetch --ansp takes neither --market nor --holdings")
+            if "--accept-withdrawals" in options and ("--holdings" in options or "--ansp" in options):
+                raise CommandValidationError("registers fetch --accept-withdrawals applies to the short registers only")
+            if "--from-dir" in options and "--holdings" not in options:
+                raise CommandValidationError("registers fetch --from-dir needs --holdings")
             markets = options.get("--market") or []
             market = markets[-1] if markets else None
             allowed = ("nl", "de") if "--holdings" in options else ("uk", "fr", "nl", "se", "no", "ie", "de")

@@ -95,7 +95,7 @@ def test_amf_latest_resource_takes_the_newest_csv_and_dates_it_from_the_name() -
         amf.latest_resource({"resources": [{"format": "pdf", "url": "u"}]})
 
 
-def test_refresh_stores_then_is_idempotent_replaces_on_change_and_refuses_a_shrunk_history(tmp_path: Path) -> None:
+def test_refresh_stores_then_is_idempotent_and_replaces_on_change(tmp_path: Path) -> None:
     clock = lambda: dt.datetime(2026, 10, 3, 18, 0, tzinfo=dt.timezone.utc)  # noqa: E731
     first = _fca_workbook(FCA_ROWS[:3])
     planned = common.refresh("uk", lambda: (first, "u"), fca.parse, tmp_path, run=False, now=clock)
@@ -109,15 +109,107 @@ def test_refresh_stores_then_is_idempotent_replaces_on_change_and_refuses_a_shru
     bigger = _fca_workbook(FCA_ROWS, sheet="Historic Disclosures 11.07.2026")
     replaced = common.refresh("uk", lambda: (bigger, "u"), fca.parse, tmp_path, run=True, now=clock)
     assert replaced.outcome == "replaced" and "replaced the stored file of 2026-07-10" in replaced.detail
+    assert replaced.withdrawn == 0 and replaced.republished == 0
     assert common.store(tmp_path, "uk").previous.exists() and len(pd.read_parquet(common.store(tmp_path, "uk").previous)) == 3
     assert len(common.store(tmp_path, "uk").read()) == 4
-    shrunk = common.refresh("uk", lambda: (first, "u"), fca.parse, tmp_path, run=True, now=clock)
-    assert shrunk.outcome == "failed" and "must not shrink" in shrunk.detail
-    assert len(common.store(tmp_path, "uk").read()) == 4  # untouched
     broken = common.refresh("uk", lambda: (b"junk", "u"), fca.parse, tmp_path, run=True, now=clock)
     assert broken.outcome == "failed" and "RegisterError" in broken.detail
     with pytest.raises(common.RegisterError, match="unknown market"):
         common.store(tmp_path, "xx")
+
+
+def test_a_row_the_regulator_drops_is_kept_marked_withdrawn_and_lives_again_when_republished(tmp_path: Path) -> None:
+    friday_night = lambda: dt.datetime(2026, 11, 27, 23, 30, tzinfo=dt.timezone.utc)  # noqa: E731
+    full = _fca_workbook(FCA_ROWS)
+    common.refresh("uk", lambda: (full, "u"), fca.parse, tmp_path, run=True, now=friday_night)
+    revised = _fca_workbook([FCA_ROWS[0], FCA_ROWS[2], FCA_ROWS[3]])  # the 2013-05-29 row is gone
+    report = common.refresh("uk", lambda: (revised, "u"), fca.parse, tmp_path, run=True, now=friday_night)
+    assert report.outcome == "replaced" and report.withdrawn == 1 and report.rows == 4
+    assert "1 rows withdrawn by the regulator, kept with withdrawn_on 2026-11-30" in report.detail
+    rows = common.store(tmp_path, "uk").read()
+    gone = rows[rows["withdrawn_on"].notna()]
+    # seen missing on a Friday night: a reader knows it from the next weekday, the same T+1 rule as published_from
+    assert gone["net_short_pct"].tolist() == [1.42] and gone["withdrawn_on"].tolist() == [dt.date(2026, 11, 30)]
+    assert gone["published_from"].tolist() == [dt.date(2013, 5, 30)]  # what the public saw, unchanged
+    state = common.store(tmp_path, "uk").load_state()
+    assert state["rows"] == 4 and state["published_rows"] == 3 and state["withdrawn_rows"] == 1
+    # a later fetch of the same file keeps the first withdrawal day
+    later = lambda: dt.datetime(2026, 12, 2, 23, 30, tzinfo=dt.timezone.utc)  # noqa: E731
+    shuffled = _fca_workbook([FCA_ROWS[3], FCA_ROWS[0], FCA_ROWS[2]])  # other bytes, the same rows
+    same = common.refresh("uk", lambda: (shuffled, "u"), fca.parse, tmp_path, run=True, now=later)
+    assert same.outcome == "unchanged" and same.rows == 4 and "only the file's bytes changed" in same.detail
+    assert common.store(tmp_path, "uk").read()["withdrawn_on"].dropna().tolist() == [dt.date(2026, 11, 30)]
+    assert common.store(tmp_path, "uk").load_state()["fetched_at"] == "2026-12-02T23:30:00Z"
+    assert len(pd.read_parquet(common.store(tmp_path, "uk").previous)) == 4  # nothing rewritten, no generation rotated
+    back = common.refresh("uk", lambda: (full, "u"), fca.parse, tmp_path, run=True, now=later)
+    assert back.outcome == "replaced" and back.republished == 1 and back.withdrawn == 0
+    assert common.store(tmp_path, "uk").read()["withdrawn_on"].isna().all() and back.rows == 4
+
+
+def test_a_file_dropping_more_rows_than_a_correction_is_refused_unless_accepted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = lambda: dt.datetime(2026, 11, 26, 23, 30, tzinfo=dt.timezone.utc)  # noqa: E731
+    common.refresh("uk", lambda: (_fca_workbook(FCA_ROWS), "u"), fca.parse, tmp_path, run=True, now=clock)
+    assert common.withdrawal_limit(4) == 50 and common.withdrawal_limit(40_000) == 400
+    monkeypatch.setattr(common, "MAX_WITHDRAWN_ROWS", 1)
+    truncated = _fca_workbook(FCA_ROWS[:2])  # two rows gone: more than one
+    refused = common.refresh("uk", lambda: (truncated, "u"), fca.parse, tmp_path, run=True, now=clock)
+    assert refused.outcome == "failed" and refused.withdrawn == 2
+    assert "drops 2 of the stored rows, more than the 1" in refused.detail and "--accept-withdrawals" in refused.detail
+    assert len(common.store(tmp_path, "uk").read()) == 4 and common.store(tmp_path, "uk").read()["withdrawn_on"].isna().all()
+    accepted = common.refresh("uk", lambda: (truncated, "u"), fca.parse, tmp_path, run=True, now=clock, accept_withdrawals=True)
+    assert accepted.outcome == "replaced" and accepted.withdrawn == 2 and accepted.rows == 4
+
+
+def test_revise_matches_rows_by_key_and_occurrence() -> None:
+    published = fca.parse(_fca_workbook(FCA_ROWS + [FCA_ROWS[0]])).rows  # the first row published twice
+    stored = common.revise(published.iloc[0:0], published, withdrawn_on=dt.date(2026, 11, 27)).rows
+    assert len(stored) == 5 and stored["withdrawn_on"].isna().all()
+    once = fca.parse(_fca_workbook(FCA_ROWS)).rows
+    revision = common.revise(stored, once, withdrawn_on=dt.date(2026, 11, 27))
+    assert revision.withdrawn == 1 and len(revision.rows) == 5  # one of the two copies is gone
+    # a changed non-key column (the AMF closing a publication) is the new version, not a withdrawal
+    closed = once.copy()
+    closed["published_to"] = dt.date(2026, 11, 20)
+    assert common.revise(once, closed, withdrawn_on=dt.date(2026, 11, 27)).withdrawn == 0
+    assert common.same_rows(once, once.iloc[::-1]) and not common.same_rows(once, closed)
+
+
+def test_downloads_are_retried_on_transient_failures_only(tmp_path: Path) -> None:
+    import urllib.error
+
+    waits: list[float] = []
+    calls = {"n": 0}
+
+    def flaky() -> tuple[bytes, str]:
+        calls["n"] += 1
+        if calls["n"] < 3:
+            raise urllib.error.URLError(TimeoutError("timed out"))
+        return _fca_workbook(FCA_ROWS), "u"
+
+    clock = lambda: dt.datetime(2026, 11, 23, 23, 30, tzinfo=dt.timezone.utc)  # noqa: E731
+    report = common.refresh("uk", flaky, fca.parse, tmp_path, run=True, now=clock, sleep=waits.append)
+    assert report.outcome == "stored" and "downloaded on attempt 3" in report.detail and waits == [30.0, 60.0]
+
+    def missing() -> tuple[bytes, str]:
+        raise urllib.error.HTTPError("https://x", 404, "Not Found", None, None)  # type: ignore[arg-type]
+
+    waits.clear()
+    failed = common.refresh("uk", missing, fca.parse, tmp_path, run=True, now=clock, sleep=waits.append)
+    assert failed.outcome == "failed" and "404" in failed.detail and waits == []
+    assert common.transient(urllib.error.HTTPError("https://x", 503, "busy", None, None))  # type: ignore[arg-type]
+    assert common.transient(ConnectionResetError()) and not common.transient(common.RegisterError("bad file"))
+
+
+def test_a_history_stored_before_withdrawals_were_tracked_reads_with_an_empty_column(tmp_path: Path) -> None:
+    rows = fca.parse(_fca_workbook(FCA_ROWS)).rows.drop(columns=["withdrawn_on"])
+    target = common.store(tmp_path, "uk")
+    target.dir.mkdir(parents=True)
+    rows.to_parquet(target.path, index=False)
+    read = target.read()
+    assert list(read.columns) == list(common.COLUMNS) and read["withdrawn_on"].isna().all()
+    con = duckdb.connect()
+    views.register(con, root=tmp_path)
+    assert con.execute(f"SELECT count(*) FROM {views.VIEW} WHERE withdrawn_on IS NULL").fetchone()[0] == 4
 
 
 def test_status_qc_and_views_over_two_markets(tmp_path: Path) -> None:

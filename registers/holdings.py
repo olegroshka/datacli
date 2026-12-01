@@ -26,6 +26,7 @@ Facts of the files are in KB-003 section 10 (probed 2026-10-05).
 from __future__ import annotations
 
 import datetime as dt
+import http.client
 import io
 import json
 from dataclasses import dataclass
@@ -524,16 +525,20 @@ def refresh_holdings(
     run: bool,
     today: dt.date | None = None,
     now: Callable[[], dt.datetime] | None = None,
+    sleep: Callable[[float], None] | None = None,
 ) -> HoldingsReport:
     """Fetch ``market``'s export(s); with ``run`` add what is new to the store (never shrinking it).
 
     ``fetch`` may return a third item, the file date (a saved export's); else
     the fetch day is the file date, since neither regulator dates the file.
+    A transient download failure is retried (:func:`registers.common.with_retries`).
     """
+    from registers.common import with_retries
+
     clock = now or (lambda: dt.datetime.now(dt.timezone.utc))
     target = HoldingsStore(root, market)
     try:
-        fetched = fetch()
+        fetched, _ = with_retries(fetch) if sleep is None else with_retries(fetch, sleep=sleep)
         payload, source = fetched[0], fetched[1]
         file_date = fetched[2] if len(fetched) > 2 else (today or clock().date())  # type: ignore[misc]
         if market == "nl":
@@ -548,7 +553,7 @@ def refresh_holdings(
             extras = {}
             key = DE_KEY
             parse_note = f"{len(fresh):,} snapshot rows"
-    except (HoldingsFormatError, OSError, ValueError, KeyError) as exc:
+    except (HoldingsFormatError, OSError, ValueError, KeyError, http.client.HTTPException) as exc:
         return HoldingsReport(market, run, None, 0, "failed", f"{type(exc).__name__}: {exc}")
     sha = _digest(payload)
     state = target.load_state()
