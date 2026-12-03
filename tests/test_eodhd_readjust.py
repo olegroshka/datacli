@@ -15,6 +15,7 @@ for _p in (_REPO_ROOT, _REPO_ROOT / "eodhd"):
         sys.path.insert(0, str(_p))
 
 import cli  # type: ignore  # noqa: E402
+import eodhd_datasets as reg  # type: ignore  # noqa: E402
 import readjust  # type: ignore  # noqa: E402
 
 duckdb = pytest.importorskip("duckdb")
@@ -179,6 +180,8 @@ def test_eligible_lanes_have_prices_and_events() -> None:
 def test_readjust_steps_refetch_full_price_history_in_chunks(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # Independent of this machine's data root: every lane looks bootstrapped.
+    monkeypatch.setattr(reg.LaneConfig, "bootstrap_missing", lambda self: False)
     monkeypatch.setattr(cli, "READJUST_CHUNK", 2)
     steps = cli.readjust_steps({"us_common": ["A.US", "B.US", "C.US"], "uk_eu": ["X.LSE"]})
     fetches = [s for s in steps if s.kind == "prices"]
