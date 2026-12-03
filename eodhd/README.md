@@ -342,6 +342,31 @@ fixes of 59 US pairs; `fix-prices --days 10 --run` re-checked them, and the
 overlay fell from 640,122 to 548,944 rows, the missing adjustments it had
 patched now coming from EODHD.
 
+**What a re-fetch brings with it.** A `--full-refresh` replaces the pair's whole
+history with EODHD's current version, not only the adjustment. Against the
+btest export built before the catch-up, 2,781 daily returns of 544 symbols
+moved by more than 0.1 percentage point, 616 of 145 symbols by more than 1. On
+those 616, Yahoo's adjusted returns side with the new history in 324 of the 366
+outside HR, and in 102 of the 108 since September (dividends, splits, spin-offs:
+BBWI 2021-08-03, KR 2022-10-21, EMBJ 2026-11-16). They side with the old one for
+HR (its history is now another series, 240 of 245), ADEA (15 of 15), and single
+days of IBKR, BKR, VC, AEO, KT, DAC; SUPN's history before 2024 now looks like
+another security (2018 close 6.45 on 220 shares, was 57.70), CMRE's closes
+before its spin-off are a fifth of what they were, and SUN's 2026-11-24 bar has
+its close above its high. The re-fetch cannot undo these. The histories as they
+were are kept outside the data root in
+`btest/data/archive/eodhd_prices_before_readjust_20261203/`, the exports built
+from them and the Yahoo comparison in `exports_before_readjust_20261203/`.
+
+**EODHD's dividend dates.** From 2016 to 2026-08 EODHD steps `adjusted_close` on
+the ex-date its dividend list gives for more than 99.5% of the dividends of 0.5%
+or more (us_common 38,459 of 38,540, us_etf 46,391 of 46,558). In 2026 1 to 5%
+a month step 1 to 4 bars early, in clusters (108 US ETFs in March, 74 in
+November, 446 of those going ex on 12-01), while the closes drop on the listed
+ex-date: the adjusted series then gains the dividend on the early bar and loses
+it again on the ex-date (IGLT +2.24% on 11-16, -2.46% on 11-19). Re-fetching
+does not move them (March's are still early), so `readjust` leaves them alone.
+
 ## 8. Fundamentals refresh
 
 Fundamentals are **not** append-only anymore. The fetchers support:
