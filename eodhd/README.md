@@ -131,6 +131,7 @@ pre-fetch numbers. The news lane is day-keyed, so the ticker verbs skip it; use 
 - `report_eodhd_raw_quality.py`: the QC engine behind `qc` (price-bearing lanes; keeps its own per-lane audit map).
 - `explore_eodhd.py`: DuckDB views + the explore verbs; `schema.py`: the versioned canonical schema.
 - `fetch_eodhd_bulk.py`: the fast path — bulk end-of-day refresh (one call per exchange) for prices/dividends/splits; used by `refresh --fast`.
+- `readjust.py`: `readjust` — finds the pairs whose stored `adjusted_close` misses a recent split or dividend; the CLI re-fetches their price history (§7b).
 - `price_fixes.py`: `fix-prices` — checks the US daily bars against Alpaca's SIP daily bars and keeps the corrections in `<data-root>/_fixes/` (§7a); `daily_store.py`: the read-only US daily adapter other sources use.
 - `fetch_eodhd_news.py`: the news day-crawler (backfill + top-up).
 - `fundamentals_refresh_common.py`: shared incremental-refresh helpers for the fundamentals fetchers (target selection, state sidecar, earnings-calendar lookup).
@@ -229,10 +230,11 @@ Caveats / when to still use the per-ticker path:
 - **First fill:** `--fast` only tops up lanes that already have a state sidecar. On
   an empty root it reports `[no state sidecar]` for every lane and fetches nothing
   (except the news top-up). Use §2.
-- **Adjustments:** bulk appends bars with the provider's current adjustment; it
-  does not re-adjust historical `adjusted_close` after a split. Tickers that split
-  are reported — run a periodic per-ticker `--full-refresh` for those. For the US
-  lanes `fix-prices` (§7a) also corrects a missing split adjustment in the overlay.
+- **Adjustments:** bulk appends bars with the provider's adjustment of that day; it
+  never re-scales the stored `adjusted_close` history when a split *or a dividend*
+  goes ex. `readjust` (§7b) re-fetches the history of the pairs this leaves stale;
+  the daily job runs it every night. For the US lanes `fix-prices` (§7a) also
+  corrects a missing split adjustment in the overlay.
 - **Large gaps:** a pair more than `--days` behind is reported and skipped (never
   hole-punched); use the normal `refresh --run` to backfill it.
 - **New listings / universe:** `--fast` updates the existing universe; run the
@@ -303,6 +305,42 @@ next run re-checks that pair. Deleting `_fixes/` returns every reader to plain
 EODHD. Alpaca needs `APCA_API_KEY_ID` / `APCA_API_SECRET_KEY`; requests follow
 the `[alpaca]` rate and quiet-window settings (no request starts in
 15:30-16:15 New York, when the paper book uses the shared key).
+
+## 7b. Re-adjusting history after splits and dividends
+
+The fast refresh (§7) appends each day's bar with that day's adjustment
+(`adjusted_close` equals `close` on the newest bar) and never re-scales the
+stored history. So from the day the daily job became bulk-only (2026-10-03) every
+split and dividend stayed out of `adjusted_close` until a pair was fetched again:
+MSFT's 2026-11-19 dividend, HYG's monthly ones, RIME's 1:10 reverse split
+(adjusted series jumping 10.6x). `readjust` finds those pairs and re-fetches their
+price history per ticker (`--full-refresh`, one EODHD unit each), so EODHD's own
+adjustment replaces the stale one:
+
+```powershell
+uv run python eodhd/cli.py readjust                    # dry run: stale pairs, ex-dates of the last 10 days
+uv run python eodhd/cli.py readjust --run              # the daily step (after the first push)
+uv run python eodhd/cli.py readjust --days 70 --run    # a catch-up over a longer window
+uv run python eodhd/cli.py readjust us_etf --limit 50  # one lane, at most 50 pairs
+```
+
+A pair is stale on an ex-date when its bars do not show the event: for a dividend,
+or a split within a factor of 1.5 (a stock dividend), the `adjusted_close / close`
+ratio steps neither on the first bar on or after the ex-date nor on the 4 bars
+before it (EODHD often steps a dividend 1 to 4 bars before the ex-date its
+dividend list gives: HYG's 2026-12-01 dividend steps on 11-27); for a larger split
+the adjusted move is nearer the split's jump than no jump. Only the move can judge
+a large split, because a re-fetched EODHD history is split-adjusted in `close` too.
+A pair whose vendor history is itself wrong (TGL never adjusted; some Helsinki
+and LSE `0xxx` dividends never adjusted) stays stale and is retried each night
+while the ex-date is in the window. `us_extended` has no dividend history, so
+only its splits are checked.
+
+Catch-up of 2026-12-03 (ex-dates from 2026-09-24): 3,907 pairs re-fetched in 25
+minutes; 36 stay stale on EODHD's side. The re-fetch switched off the price
+fixes of 59 US pairs; `fix-prices --days 10 --run` re-checked them, and the
+overlay fell from 640,122 to 548,944 rows, the missing adjustments it had
+patched now coming from EODHD.
 
 ## 8. Fundamentals refresh
 
@@ -411,7 +449,7 @@ vendor's 1m volume mishandles the closing cross, and every run rebuilds a fix
 against the daily volume (`intraday_volume.py`, `--volume-fix`;
 `EODHD_INTRADAY_DATA_MANIFEST.md` caveat 2). `sync push` includes the bars
 (since 2026-11-13).
-Scheduled by `eodhd-intraday-1m-daily` (12:00 Tue-Sat), separate from the 05:00
+Scheduled by `eodhd-intraday-1m-daily` (12:00 Tue-Sat), separate from the 01:45 (05:00 until 2026-12-03)
 end-of-day job.
 
 ## 10. Typical run order (per-ticker scripts)

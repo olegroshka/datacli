@@ -444,7 +444,7 @@ The job, built in cut 2:
 | logon | logged-off (S4U), enabled by the owner from an elevated terminal |
 | policy | stop on first failure, skip on overlap, timeout 3 hours |
 
-The 05:00 job finishes by about 05:20, judging by its last 8 runs.
+The 05:00 job finished by about 05:20, judging by its last 8 runs (it runs at 01:45 since 2026-12-03 and ends by about 02:15).
 
 The draft was created on 2026-11-13 (`schedule drafts` shows it) with
 `--weekly 06:00 --days tuesday..saturday --wake --logged-off --timeout 10800`.

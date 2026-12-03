@@ -101,6 +101,9 @@ class ValidatedCommand:
     bindings: tuple[RuntimeBinding, ...]
 
 
+#: Lanes with daily prices and an event history: what `eodhd readjust` checks
+#: (kept equal to eodhd/readjust.py eligible_lanes() by a test).
+EODHD_READJUST_LANES = {"us_common", "uk_eu", "us_etf", "us_extended", "uk_eu_etf"}
 EODHD_LANES = {
     "us_common",
     "uk_eu",
@@ -135,6 +138,7 @@ CAPABILITIES = (
     Capability("eodhd", "refresh", "CORE", True, True, True),
     Capability("eodhd", "reindex", "CORE", True, False),
     Capability("eodhd", "fix-prices", "OPTIONAL", True, True, True),
+    Capability("eodhd", "readjust", "OPTIONAL", True, True, True),
     Capability("sync", "push", "CORE", True, True, True),
     Capability("eodhd", "status", "OPTIONAL", False, False),
     Capability("eodhd", "qc", "OPTIONAL", False, False),
@@ -521,6 +525,26 @@ class CommandRegistry:
                         raise CommandValidationError(
                             f"{flag} must be a positive integer"
                         ) from exc
+        elif identity == "eodhd readjust":
+            positionals, options = _parse_known_options(
+                argv,
+                boolean={"--run"},
+                scalar={"--days", "--limit"},
+            )
+            unknown = set(positionals) - EODHD_READJUST_LANES
+            if unknown:
+                raise CommandValidationError(
+                    f"EODHD lane without prices and events: {sorted(unknown)[0]}"
+                )
+            for flag in ("--days", "--limit"):
+                if flag in options:
+                    try:
+                        if int(options[flag][-1]) <= 0:
+                            raise ValueError
+                    except ValueError as exc:
+                        raise CommandValidationError(
+                            f"{flag} must be a positive integer"
+                        ) from exc
         elif identity == "eodhd status":
             positionals, options = _parse_known_options(
                 argv,
@@ -821,7 +845,13 @@ class CommandRegistry:
             bindings.append(root_binding)
             mode = (
                 "exclusive"
-                if identity in {"eodhd refresh", "eodhd reindex", "eodhd fix-prices"}
+                if identity
+                in {
+                    "eodhd refresh",
+                    "eodhd reindex",
+                    "eodhd fix-prices",
+                    "eodhd readjust",
+                }
                 else "shared"
             )
             claims.append(ResourceClaim(root_binding.resource_id, mode))
@@ -1109,7 +1139,7 @@ class CommandRegistry:
                                 "Google Drive is not signed in; run `sync login` interactively",
                             )
                         )
-            if command.family == "eodhd" and command.verb == "refresh":
+            if command.family == "eodhd" and command.verb in {"refresh", "readjust"}:
                 if not _has_eodhd_credential(validation):
                     findings.append(
                         Finding(

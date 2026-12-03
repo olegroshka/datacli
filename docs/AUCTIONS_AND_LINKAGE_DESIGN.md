@@ -285,6 +285,14 @@ the job runs logged off (S4U), and Windows only registers that elevated. An
 enable from a normal terminal would commit the generation, fail to install,
 and leave the job in `stale_dispatch` until an elevated `schedule reconcile`.
 
+Since 2026-12-03 the job runs at **01:45 London** (generation 9): the auction
+prints of the session are final after 20:30 New York, which is 01:30 London all
+year (00:30 in the weeks when only one side has changed its clocks), and a
+sample of EODHD's US bulk at 01:15 London lacked only untraded names. The order
+since generation 8 is refresh, reindex, push, `eodhd fix-prices`, `alpaca
+fetch`, `linkage build`, push; the draft of generation 10 adds `eodhd readjust`
+after the first push.
+
 Not a sync unit yet: the auctions can be fetched again from Alpaca and the
 linkage datasets rebuilt, so neither root is pushed to Drive until the owner
 adds it.

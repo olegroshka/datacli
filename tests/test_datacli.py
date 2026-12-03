@@ -157,6 +157,7 @@ def test_complete_schedule_covers_operations_options_and_allowlist() -> None:
     line = "schedule add demo -- eodhd r"
     start = line.rfind(" ") + 1
     assert _completions(app.complete_schedule("r", line, start, len(line))) == {
+        "readjust",
         "refresh",
         "reindex",
     }

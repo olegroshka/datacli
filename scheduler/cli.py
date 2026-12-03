@@ -140,6 +140,7 @@ SCHEDULE_COMMAND_COMPLETIONS: dict[tuple[str, str], tuple[str, ...]] = {
     ),
     ("eodhd", "reindex"): (),
     ("eodhd", "fix-prices"): ("--run", "--all", "--days", "--tickers", "--limit"),
+    ("eodhd", "readjust"): ("--run", "--days", "--limit"),
     ("eodhd", "status"): (
         "us_common",
         "uk_eu",
@@ -248,6 +249,10 @@ SCHEDULE_COMMAND_HELP: dict[tuple[str, str], tuple[str, str]] = {
     ("eodhd", "fix-prices"): (
         "eodhd fix-prices [--all | --days N | --tickers LIST] [--limit N] --run",
         "check US daily bars against Alpaca's SIP bars and rewrite the corrections overlay (needs APCA_API_KEY_ID / APCA_API_SECRET_KEY; skips the quiet window)",
+    ),
+    ("eodhd", "readjust"): (
+        "eodhd readjust [LANE ...] [--days N] [--limit N] --run",
+        "re-fetch the price history of pairs whose adjusted_close misses a recent split or dividend; one paid EODHD unit per pair",
     ),
     ("eodhd", "status"): (
         "eodhd status [LANE] [OPTIONS]",

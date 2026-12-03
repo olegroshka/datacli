@@ -1,0 +1,214 @@
+"""Pairs whose stored history misses a recent split or dividend (eodhd/readjust.py)."""
+
+from __future__ import annotations
+
+import datetime as dt
+import sys
+from pathlib import Path
+
+import pandas as pd
+import pytest
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+for _p in (_REPO_ROOT, _REPO_ROOT / "eodhd"):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+
+import cli  # type: ignore  # noqa: E402
+import readjust  # type: ignore  # noqa: E402
+
+duckdb = pytest.importorskip("duckdb")
+
+DAYS = pd.bdate_range("2026-11-10", periods=6)  # 10, 11, 12, 13, 16, 17 Nov
+EX = DAYS[4]  # Monday 16 Nov
+
+
+def _bars(ticker: str, closes: list[float], adjusted: list[float]) -> pd.DataFrame:
+    return pd.DataFrame(
+        {
+            "ticker": ticker,
+            "exchange": "US",
+            "date": DAYS[: len(closes)],
+            "close": closes,
+            "adjusted_close": adjusted,
+        }
+    )
+
+
+def _event(ticker: str, split_ratio: float | None = None, when=EX) -> dict:
+    return {
+        "ticker": ticker,
+        "exchange": "US",
+        "ex_date": when,
+        "split_ratio": float("nan") if split_ratio is None else split_ratio,
+    }
+
+
+def _judge(bars: list[pd.DataFrame], events: list[dict]) -> dict[str, bool]:
+    judged = readjust.judge(pd.DataFrame(events), pd.concat(bars))
+    return dict(zip(judged["ticker"], judged["stale"]))
+
+
+def test_a_dividend_the_bulk_appended_over_is_stale_a_refetched_one_is_not() -> None:
+    # Bulk-appended bars carry adjusted == close each day: the ratio never steps.
+    appended = _bars("MSFT", [508.0, 506.0, 510.0, 509.0, 498.3, 500.0], [508.0, 506.0, 510.0, 509.0, 498.3, 500.0])
+    # The vendor's own history scales every bar before the ex-date.
+    refetched = _bars("SPY", [757.0, 754.0, 762.0, 761.0, 761.7, 763.0], [755.1, 752.1, 760.1, 759.1, 761.7, 763.0])
+    out = _judge([appended, refetched], [_event("MSFT"), _event("SPY")])
+    assert out == {"MSFT": True, "SPY": False}
+
+
+def test_a_dividend_the_vendor_adjusted_a_few_bars_early_is_not_stale() -> None:
+    # EODHD steps MANI's 2026-09-24 dividend between 09-18 and 09-21 (3 bars early).
+    early = _bars("MANI", [26.19, 26.245, 26.27, 26.23, 25.78, 25.77], [25.756, 26.245, 26.27, 26.23, 25.78, 25.77])
+    # A flat ratio over the 4 bars before the ex-date and on it: still stale.
+    too_early = pd.DataFrame(
+        {
+            "ticker": "OLDS",
+            "exchange": "US",
+            "date": pd.bdate_range("2026-11-02", periods=11),
+            "close": [26.0] * 10 + [25.6],
+            "adjusted_close": [25.6] + [26.0] * 9 + [25.6],
+        }
+    )
+    out = _judge([early, too_early], [_event("MANI"), _event("OLDS")])
+    assert out == {"MANI": False, "OLDS": True}
+
+
+def test_a_big_split_is_judged_by_the_adjusted_move_not_the_ratio() -> None:
+    # RIME: 1:10 reverse split, history not re-scaled -> adjusted jumps 10.6x.
+    stale = _bars("RIME", [0.06, 0.05, 0.05, 0.05, 0.53, 0.40], [0.06, 0.05, 0.05, 0.05, 0.53, 0.40])
+    # A re-fetched EODHD history is split-adjusted in close as well: the ratio
+    # stays flat although the series is right, so the ratio rule would misfire.
+    refetched = _bars("CRIS", [0.60, 0.50, 0.50, 0.50, 0.53, 0.40], [0.60, 0.50, 0.50, 0.50, 0.53, 0.40])
+    # Forward 4:1 split adjusted in adjusted_close only (raw close drops 4x).
+    forward_ok = _bars("SNDK", [400.0, 404.0, 402.0, 400.0, 101.0, 102.0], [100.0, 101.0, 100.5, 100.0, 101.0, 102.0])
+    forward_stale = _bars("EMBJ", [40.0, 40.4, 40.2, 40.0, 10.1, 10.2], [40.0, 40.4, 40.2, 40.0, 10.1, 10.2])
+    out = _judge(
+        [stale, refetched, forward_ok, forward_stale],
+        [_event("RIME", 0.1), _event("CRIS", 0.1), _event("SNDK", 4.0), _event("EMBJ", 4.0)],
+    )
+    assert out == {"RIME": True, "CRIS": False, "SNDK": False, "EMBJ": True}
+
+
+def test_a_small_split_is_judged_like_a_dividend() -> None:
+    # A 5% stock dividend (split_ratio 1.05) is inside the noise of a day's move.
+    flat = _bars("LARK", [32.0, 32.1, 32.0, 31.9, 30.7, 30.8], [32.0, 32.1, 32.0, 31.9, 30.7, 30.8])
+    stepped = _bars("CBSH", [56.0, 56.1, 56.0, 55.9, 53.5, 53.6], [53.3, 53.4, 53.3, 53.2, 53.5, 53.6])
+    out = _judge([flat, stepped], [_event("LARK", 1.05), _event("CBSH", 1.05)])
+    assert out == {"LARK": True, "CBSH": False}
+
+
+def test_an_ex_date_without_a_bar_or_a_bar_before_it_is_not_judged() -> None:
+    bars = _bars("AAA", [10.0, 10.0, 10.0, 10.0], [10.0, 10.0, 10.0, 10.0])  # ends 13 Nov
+    events = [
+        _event("AAA"),  # 16 Nov: not stored yet (future ex-date, or not traded)
+        _event("AAA", when=DAYS[0]),  # the first stored bar: nothing before it
+    ]
+    assert readjust.judge(pd.DataFrame(events), bars).empty
+
+
+def test_a_name_that_did_not_trade_on_the_ex_date_is_judged_on_its_next_bar() -> None:
+    # No bar on Monday 16 Nov; the next bar (17 Nov) must show the step.
+    days = [DAYS[0], DAYS[1], DAYS[2], DAYS[3], DAYS[5]]
+    appended = pd.DataFrame(
+        {"ticker": "ILLQ", "exchange": "US", "date": days, "close": [20.0] * 4 + [19.8], "adjusted_close": [20.0] * 4 + [19.8]}
+    )
+    refetched = pd.DataFrame(
+        {"ticker": "OKAY", "exchange": "US", "date": days, "close": [20.0] * 4 + [19.8], "adjusted_close": [19.8] * 4 + [19.8]}
+    )
+    out = _judge([appended, refetched], [_event("ILLQ"), _event("OKAY")])
+    assert out == {"ILLQ": True, "OKAY": False}
+
+
+def test_stale_pairs_are_listed_once_oldest_ex_date_first() -> None:
+    judged = pd.DataFrame(
+        {
+            "ticker": ["B", "A", "B", "C"],
+            "exchange": ["US", "LSE", "US", "US"],
+            "ex_date": pd.to_datetime(["2026-11-17", "2026-11-18", "2026-11-12", "2026-11-11"]),
+            "stale": [True, True, True, False],
+        }
+    )
+    assert readjust.stale_pairs(judged) == ["B.US", "A.LSE"]
+    assert readjust.stale_pairs(judged, limit=1) == ["B.US"]
+
+
+def test_find_stale_reads_the_lane_files_and_folds_a_days_events(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prices = pd.concat(
+        [
+            _bars("MSFT", [508.0, 506.0, 510.0, 509.0, 498.3, 500.0], [508.0, 506.0, 510.0, 509.0, 498.3, 500.0]),
+            _bars("SNDK", [400.0, 404.0, 402.0, 400.0, 101.0, 102.0], [100.0, 101.0, 100.5, 100.0, 101.0, 102.0]),
+        ]
+    )
+    prices["date"] = prices["date"].dt.strftime("%Y-%m-%d")
+    prices.to_parquet(tmp_path / "prices.parquet")
+    pd.DataFrame(
+        {
+            "ticker": ["MSFT", "SNDK", "OLD"],
+            "exchange": "US",
+            "ex_date": [EX.date().isoformat(), EX.date().isoformat(), "2026-01-02"],
+            "dividend": [0.91, 0.10, 0.5],
+            "unadjusted_dividend": [0.91, 0.10, 0.5],
+        }
+    ).to_parquet(tmp_path / "dividends.parquet")
+    # SNDK splits 4:1 and pays on the same day: the split's rule decides.
+    pd.DataFrame(
+        {"ticker": ["SNDK"], "exchange": ["US"], "ex_date": [EX.date().isoformat()], "split_ratio": [4.0]}
+    ).to_parquet(tmp_path / "splits.parquet")
+    files = {"prices": "prices.parquet", "dividends": "dividends.parquet", "splits": "splits.parquet"}
+    monkeypatch.setattr(readjust, "_output", lambda lane, kind: tmp_path / files[kind])
+
+    con = duckdb.connect()
+    judged = readjust.find_stale(con, "us_common", as_of=dt.date(2026, 11, 18), days=10)
+    assert set(judged["lane"]) == {"us_common"}
+    assert dict(zip(judged["ticker"], judged["rule"])) == {"MSFT": "ratio_flat", "SNDK": "split_move"}
+    assert readjust.stale_pairs(judged) == ["MSFT.US"]  # OLD is outside the window
+
+
+def test_eligible_lanes_have_prices_and_events() -> None:
+    from scheduler.commands import EODHD_READJUST_LANES
+
+    lanes = readjust.eligible_lanes()
+    assert set(lanes) == EODHD_READJUST_LANES  # the scheduler admits the same lanes
+    assert "intraday" not in lanes and "news" not in lanes
+
+
+def test_readjust_steps_refetch_full_price_history_in_chunks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(cli, "READJUST_CHUNK", 2)
+    steps = cli.readjust_steps({"us_common": ["A.US", "B.US", "C.US"], "uk_eu": ["X.LSE"]})
+    fetches = [s for s in steps if s.kind == "prices"]
+    assert [s.lane for s in fetches] == ["us_common", "us_common", "uk_eu"]
+    for step in fetches:
+        assert "--full-refresh" in step.args
+        assert step.args[step.args.index("--tickers") + 1 :] in (["A.US", "B.US"], ["C.US"], ["X.LSE"])
+    assert steps[-1].kind == "write"  # the status files are rewritten last
+    assert not any(s.kind == "universe" for s in steps)
+
+
+def test_scheduler_admits_readjust_with_an_exclusive_eodhd_root(tmp_path: Path) -> None:
+    from scheduler.commands import (
+        CommandValidationError,
+        ValidationContext,
+        default_registry,
+    )
+
+    data = tmp_path / "data"
+    data.mkdir()
+    config = tmp_path / "datacli.toml"
+    config.write_text(f'[eodhd]\ndata_root = "{data.as_posix()}"\n', encoding="utf-8")
+    context = ValidationContext.current(_REPO_ROOT, Path(sys.executable), config, environment={})
+    registry = default_registry()
+    validated = registry.validate("eodhd", "readjust", ["us_common", "--days", "10", "--run"], context)
+    modes = {c.resource_id: c.mode for c in validated.spec.resources}
+    root_claims = [m for rid, m in modes.items() if "data" in rid and "toml" not in rid]
+    assert root_claims == ["exclusive"]
+    for bad in (["--days", "0", "--run"], ["nolane", "--run"], ["index_ref", "--run"], ["--limit", "x", "--run"]):
+        with pytest.raises(CommandValidationError):
+            registry.validate("eodhd", "readjust", bad, context)
+    with pytest.raises(CommandValidationError):
+        registry.validate("eodhd", "readjust", ["--days", "10"], context)  # needs --run

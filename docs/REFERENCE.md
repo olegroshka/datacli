@@ -41,6 +41,7 @@ Run any command with `--help` for its full options.
 | Command | What it does | Direct entry point |
 |---|---|---|
 | `fetch` / `refresh [lanes] [--fast] [--run]` `$` | Download / top up data (dry-run unless `--run`) | `eodhd/cli.py refresh` |
+| `readjust [lanes] [--days N] [--limit N] [--run]` `$` | Re-fetch the price history of pairs whose `adjusted_close` misses a split or dividend that went ex in the last N days (the fast refresh never re-scales history); one unit per pair | `eodhd/cli.py readjust` |
 | `probe TICKER…` `$` | Ad-hoc availability probe; caches raw payloads under `<data-root>/probe_cache/`, never touches lane outputs | `eodhd/cli.py probe` |
 | `macro fetch [--run]` | Pull FRED (needs `FRED_API_KEY`) + EODHD macro series (`$`) | `python -m macro.cli fetch` |
 | `sec fetch [--limit N] [--full] --run` | Download the SEC's Form 13F data-set archives (public, no key, needs `SEC_USER_AGENT`; 20 to 100 MB each) | `python -m sec.cli fetch` |
@@ -534,10 +535,13 @@ own folder next to `remote_root` (`datacli/macro`, `datacli/finra`, ...; the
 `local` backend uses siblings of `local_dest`). `status`, `push` and
 `reconcile` report every unit; the exit code is the worst of them.
 
-The 05:00 daily job pushes twice: right after the EODHD refresh, so a failing
-Alpaca step cannot hold the prices back, and again after `fix-prices`, the
-Alpaca auctions and linkage, so those reach Drive the same morning. The 23:30
-FINRA job has no push of its own; its output goes up with the 05:00 push.
+The daily job runs at 01:45 London (05:00 until 2026-12-03), after Alpaca's
+auction prints are final (20:30 New York) and two hours after the FINRA job. It
+pushes twice: right after the EODHD refresh, so a failing later step cannot hold
+the prices back, and again after `eodhd readjust`, `fix-prices`, the Alpaca
+auctions and linkage, so those reach Drive the same night. The 23:30 FINRA job
+ends with its own push (since 2026-12-03), so its output reaches Drive the same
+night too.
 
 The push reads the sibling roots without claiming their scheduler locks (its
 claims predate the siblings; changing them would invalidate every job holding

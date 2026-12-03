@@ -12,9 +12,10 @@ lanes (so ``us_common`` and ``us_etf`` share the single ``US`` pull).
 Scope / caveat:
 - Handles prices, dividends, splits (the state-backed, per-ticker-today datasets).
   Fundamentals is refreshed separately by its own ``--update`` mode.
-- Bulk appends new bars with the provider's *current* adjustment; it does NOT
-  re-adjust historical ``adjusted_close`` after a split. Tickers that split on a
-  fetched day are reported so they can get a periodic per-ticker ``--full-refresh``.
+- Bulk appends new bars with the provider's adjustment of that day; it does NOT
+  re-scale historical ``adjusted_close`` when a split or dividend goes ex.
+  ``eodhd readjust`` (readjust.py) finds the pairs this leaves stale and
+  re-fetches their price history per ticker; the daily job runs it nightly.
 - A pair whose gap to today exceeds ``--days`` is skipped (never hole-punched) and
   reported; run the normal per-ticker refresh for those. "Gap" counts business
   days, so a Friday or Saturday coverage meeting a Monday window is no hole.

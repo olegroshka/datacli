@@ -108,6 +108,7 @@ def test_registry_matches_admitted_inventory_and_rejects_forbidden(
         "eodhd refresh",
         "eodhd reindex",
         "eodhd fix-prices",
+        "eodhd readjust",
         "eodhd status",
         "eodhd qc",
         "macro fetch",
@@ -1069,6 +1070,7 @@ def test_scheduler_completion_covers_registry_and_command_values() -> None:
         "refresh",
         "reindex",
         "fix-prices",
+        "readjust",
         "status",
         "qc",
     }

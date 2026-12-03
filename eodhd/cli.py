@@ -29,6 +29,7 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass, field
+from datetime import date, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -77,6 +78,10 @@ COMMAND_HELP: list[tuple[str, str]] = [
     ("bars", "One trading day of a pair's 1m bars, resampled (intraday lane)"),
     ("universe", "Intraday universe members at a date, or a quarter's changes"),
     ("qc", "Run raw-data quality checks (qc [lane] [dataset])"),
+    (
+        "readjust",
+        "Re-fetch the price history of pairs a recent split or dividend left stale ($)",
+    ),
     (
         "fix-prices",
         "Check US daily bars against Alpaca and keep the corrections (dry-run unless --run)",
@@ -565,6 +570,101 @@ def cmd_refresh(argv: list[str]) -> int:
     )
 
 
+#: Tickers per re-fetch step, so a long catch-up stays under the Windows
+#: command-line limit.
+READJUST_CHUNK = 400
+
+
+def readjust_steps(specs_by_lane: dict[str, list[str]]) -> list[Step]:
+    """Per-ticker ``--full-refresh`` price steps for the stale pairs of each lane."""
+    steps: list[Step] = []
+    for lane, specs in specs_by_lane.items():
+        for start in range(0, len(specs), READJUST_CHUNK):
+            chunk = specs[start : start + READJUST_CHUNK]
+            steps += build_refresh_plan(
+                [lane],
+                kinds={"prices"},
+                with_universe=False,
+                passthrough=["--full-refresh", "--tickers", *chunk],
+            )
+    return with_status_step(steps)
+
+
+def cmd_readjust(argv: list[str]) -> int:
+    """Re-fetch the price history of pairs a recent split or dividend left stale."""
+    import readjust  # type: ignore[import-not-found]
+
+    parser = argparse.ArgumentParser(
+        prog=f"{PROG} readjust",
+        description="The fast refresh appends each day's bar but never re-scales the "
+        "stored history when a split or dividend goes ex, so adjusted_close misses "
+        "it. This finds the pairs whose bars around a recent ex-date show no "
+        "adjustment and re-fetches their price history per ticker (one EODHD unit "
+        "each). Prints the plan and does nothing unless --run is given. See "
+        "eodhd/readjust.py for the rules.",
+    )
+    eligible = readjust.eligible_lanes()
+    parser.add_argument(
+        "lanes",
+        nargs="*",
+        metavar="LANE",
+        help=f"Lanes to check (default: all with events: {', '.join(eligible)})",
+    )
+    parser.add_argument(
+        "--days",
+        type=int,
+        default=10,
+        help="Judge ex-dates from this many calendar days back (default 10).",
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="Re-fetch at most N pairs per lane, oldest ex-date first.",
+    )
+    parser.add_argument(
+        "--run", action="store_true", help="Actually re-fetch (default: dry-run)."
+    )
+    args = parser.parse_args(argv)
+    lanes = args.lanes or eligible
+    bad = [name for name in lanes if name not in eligible]
+    if bad:
+        _bad_choice("lane", bad[0], tuple(eligible))
+        return 2
+    if args.days <= 0 or (args.limit is not None and args.limit <= 0):
+        parser.error("--days and --limit must be positive")
+
+    import duckdb
+
+    con = duckdb.connect()
+    as_of = date.today()
+    specs_by_lane: dict[str, list[str]] = {}
+    print(f"readjust: ex-dates {as_of - timedelta(days=args.days)} to {as_of}")
+    for lane in lanes:
+        judged = readjust.find_stale(con, lane, as_of=as_of, days=args.days)
+        specs = readjust.stale_pairs(judged, args.limit)
+        stale = judged[judged["stale"]]
+        print(
+            f"  {lane:<16} {len(judged):>6} ex-dates judged  {len(stale):>5} stale "
+            f"({int((stale['rule'] == 'ratio_flat').sum())} dividend or small split, "
+            f"{int((stale['rule'] == 'split_move').sum())} split)  "
+            f"-> {len(specs)} pair(s) to re-fetch"
+        )
+        if specs:
+            sample = " ".join(specs[:12]) + (" ..." if len(specs) > 12 else "")
+            print(f"  {'':<16} {sample}")
+            specs_by_lane[lane] = specs
+    total = sum(len(s) for s in specs_by_lane.values())
+    if not total:
+        print("nothing to re-fetch")
+        return 0
+    print(f"{total} pair(s), about {total} EODHD unit(s)")
+    if not args.run:
+        print("dry-run only — re-run with --run to re-fetch (hits the paid EODHD API).")
+        return 0
+    return _print_and_run_steps(readjust_steps(specs_by_lane), run=True, keep_going=False)
+
+
 def _print_and_run_steps(steps: list[Step], *, run: bool, keep_going: bool) -> int:
     """Show the plan table; execute the steps in order when ``run`` is set."""
     from rich.text import Text
@@ -892,6 +992,11 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_status(rest)
     if command == "qc":
         return cmd_qc(rest)
+    if command == "readjust":
+        from scheduler.commands import direct_mutation_lock
+
+        with direct_mutation_lock("eodhd", "readjust", rest):
+            return cmd_readjust(rest)
     if command == "fix-prices":
         from scheduler.commands import direct_mutation_lock
 
