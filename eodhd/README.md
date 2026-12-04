@@ -362,6 +362,23 @@ SUPN is not one of them: Yahoo agrees with EODHD's new SUPN from 2023 on (and
 with its 2018 volumes), so the ticker now names another security and the old
 history was Supernus's with the new security's bars appended from November.
 
+Nor are most of the single days. The `fix-prices --all` sweep of 2026-12-04 (47
+minutes, 17,508 Alpaca requests) found nothing to fix on any of them: IBKR
+2019-10-07/08, BKR 2019-10-18 and VC 2018-06-08 were zero-volume bars repeating
+the previous close in the old history (Yahoo shows no move on them either) and
+are traded bars in the new one, which Alpaca's SIP bars agree with; KT and DAC
+are dividends EODHD steps early (below). Only AEO's 2020-04-29 is off: its
+closes are right, its adjusted return 1.8 points high. The sweep added 4,970 fix
+rows, 4,198 of them LEXX's (its 2026 reverse split left a false +1,300% day on
+07-27), and dropped 292 (overlay 552,914 to 557,592 rows).
+
+The nightly step can bring the same. Of the 67 pairs it re-fetched on
+2026-12-04, 64 now carry their adjustment, J and LIVE.LSE came back closer to
+Yahoo, and FCHL (`us_extended`) came back with its 1-for-200 reverse split of
+12-03 garbled: closes divided by 200 and rounded to four decimals (0.0001 on
+some days), where the stored ones were right. Alpaca's FCHL starts 2025-09, too
+short for `fix-prices` to judge.
+
 **Pinned pairs.** `eodhd/readjust_pins.toml` lists the pairs whose stored history
 is kept (HR, ADEA, CMRE since 2026-12-03, each with the evidence). `readjust`
 never re-fetches them; their splits and dividends going ex on or after the pin's
