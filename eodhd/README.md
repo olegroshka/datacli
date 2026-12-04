@@ -358,6 +358,27 @@ were are kept outside the data root in
 `btest/data/archive/eodhd_prices_before_readjust_20261203/`, the exports built
 from them and the Yahoo comparison in `exports_before_readjust_20261203/`.
 
+SUPN is not one of them: Yahoo agrees with EODHD's new SUPN from 2023 on (and
+with its 2018 volumes), so the ticker now names another security and the old
+history was Supernus's with the new security's bars appended from November.
+
+**Pinned pairs.** `eodhd/readjust_pins.toml` lists the pairs whose stored history
+is kept (HR, ADEA, CMRE since 2026-12-03, each with the evidence). `readjust`
+never re-fetches them; their splits and dividends going ex on or after the pin's
+`adjust_from` are applied by readjust itself, every earlier `adjusted_close`
+scaled by `1 - dividend / last close before the ex-date` or `1 / split_ratio`,
+on the ex-date EODHD's lists give. `readjust --restore-from DIR --run` puts the
+pinned pairs' history back from a copy of the lane files (`DIR/<lane>.parquet`)
+first; the scheduler does not admit it. A manual `refresh --full-refresh` of a
+pinned pair brings EODHD's history back. After a restore in a US lane run
+`fix-prices --tickers <pairs> --run`: a fix dropped while EODHD's history was in
+place does not come back with the rows (CMRE's 2025 spin-off correction, 3,647
+rows, was re-made that way on 2026-12-03).
+
+```powershell
+uv run python eodhd/cli.py readjust us_common --days 60 --restore-from ..\btest\data\archive\eodhd_prices_before_readjust_20261203
+```
+
 **EODHD's dividend dates.** From 2016 to 2026-08 EODHD steps `adjusted_close` on
 the ex-date its dividend list gives for more than 99.5% of the dividends of 0.5%
 or more (us_common 38,459 of 38,540, us_etf 46,391 of 46,558). In 2026 1 to 5%

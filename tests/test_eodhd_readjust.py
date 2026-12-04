@@ -215,3 +215,139 @@ def test_scheduler_admits_readjust_with_an_exclusive_eodhd_root(tmp_path: Path) 
             registry.validate("eodhd", "readjust", bad, context)
     with pytest.raises(CommandValidationError):
         registry.validate("eodhd", "readjust", ["--days", "10"], context)  # needs --run
+
+
+# --- pinned pairs: kept history, adjusted here ---------------------------------
+
+
+def test_the_repo_pin_list_loads_and_names_lanes_readjust_checks() -> None:
+    pins = readjust.load_pins()
+    assert {p.spec for p in pins} >= {"HR.US", "ADEA.US", "CMRE.US"}
+    assert all(p.lane in readjust.eligible_lanes() and p.reason for p in pins)
+
+
+@pytest.mark.parametrize(
+    "entry, message",
+    [
+        ('pair = "HR"\nlane = "us_common"\nadjust_from = 2026-09-01\nreason = "x"', "TICKER.EXCHANGE"),
+        ('pair = "HR.US"\nlane = "intraday"\nadjust_from = 2026-09-01\nreason = "x"', "lane"),
+        ('pair = "HR.US"\nlane = "us_common"\nadjust_from = "soon"\nreason = "x"', "adjust_from"),
+        ('pair = "HR.US"\nlane = "us_common"\nadjust_from = 2026-09-01', "reason"),
+    ],
+)
+def test_a_malformed_pin_is_refused(tmp_path: Path, entry: str, message: str) -> None:
+    path = tmp_path / "pins.toml"
+    path.write_text("[[pin]]\n" + entry + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match=message):
+        readjust.load_pins(path)
+
+
+def test_pinned_pairs_are_never_re_fetched() -> None:
+    pin = readjust.Pin("HR", "US", "us_common", dt.date(2026, 9, 1), "kept")
+    judged = pd.DataFrame(
+        {"ticker": ["HR", "MSFT"], "exchange": "US", "ex_date": pd.to_datetime([EX, EX]), "stale": True}
+    )
+    assert readjust.stale_pairs(readjust.drop_pinned(judged, [pin])) == ["MSFT.US"]
+
+
+def test_a_dividend_listed_twice_counts_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pd.DataFrame(
+        {
+            "ticker": ["JUST", "JUST", "SPCL", "SPCL"],
+            "exchange": "US",
+            "ex_date": ["2026-09-24"] * 4,
+            "dividend": [0.247, 0.24718, 0.25, 2.00],  # SPCL: regular + special
+            "unadjusted_dividend": [0.247, 0.24718, 0.25, 2.00],
+        }
+    ).to_parquet(tmp_path / "dividends.parquet")
+    monkeypatch.setattr(readjust, "_output", lambda lane, kind: tmp_path / f"{kind}.parquet")
+    out = readjust.load_dividend_amounts(duckdb.connect(), "us_common", dt.date(2026, 9, 1), dt.date(2026, 9, 30))
+    assert dict(zip(out["ticker"], out["dividend"])) == {"JUST": pytest.approx(0.247), "SPCL": pytest.approx(2.25)}
+
+
+def test_local_factors_scale_by_the_dividend_or_the_split() -> None:
+    bars = pd.concat(
+        [
+            _bars("HR", [20.0, 19.9, 19.8, 19.36, 19.1, 19.2], [20.0, 19.9, 19.8, 19.36, 19.1, 19.2]),
+            _bars("SPL", [40.0, 40.4, 40.2, 40.0, 10.1, 10.2], [40.0, 40.4, 40.2, 40.0, 10.1, 10.2]),
+            _bars("BAD", [1.0, 1.0, 1.0, 1.0, 1.0, 1.0], [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]),
+        ]
+    )
+    stale = pd.DataFrame([_event("HR"), _event("SPL", 4.0), _event("BAD")])
+    dividends = pd.DataFrame(
+        {"ticker": ["HR", "BAD"], "exchange": "US", "ex_date": [EX, EX], "dividend": [0.24, 3.0]}
+    )
+    f = readjust.local_factors(stale, dividends, bars).set_index("ticker")
+    assert f.loc["HR", "factor"] == pytest.approx(1 - 0.24 / 19.36)  # the close before the ex-date
+    assert f.loc["SPL", "factor"] == pytest.approx(0.25)
+    assert pd.isna(f.loc["BAD", "factor"])  # a dividend above the price is not applied
+
+
+def test_apply_factors_scales_only_that_pairs_bars_before_the_ex_date() -> None:
+    frame = pd.concat([_bars("HR", [10.0] * 6, [10.0] * 6), _bars("ZZ", [5.0] * 6, [5.0] * 6)])
+    frame["date"] = frame["date"].dt.strftime("%Y-%m-%d")  # as the lane files store it
+    factors = pd.DataFrame({"ticker": ["HR"], "exchange": ["US"], "ex_date": [EX], "factor": [0.9]})
+    out = readjust.apply_factors(frame.reset_index(drop=True), factors)
+    hr = out[out["ticker"] == "HR"]
+    assert hr["adjusted_close"].tolist() == pytest.approx([9.0, 9.0, 9.0, 9.0, 10.0, 10.0])
+    assert out[out["ticker"] == "ZZ"]["adjusted_close"].tolist() == [5.0] * 6
+    assert out["close"].tolist() == frame["close"].tolist()
+
+
+def test_restore_rows_puts_the_kept_history_back_and_keeps_later_bars() -> None:
+    current = pd.concat([_bars("HR", [1.0] * 6, [1.0] * 6), _bars("ZZ", [5.0] * 6, [5.0] * 6)])
+    current["date"] = current["date"].dt.strftime("%Y-%m-%d")
+    kept = _bars("HR", [2.0] * 5, [1.8] * 5)  # through 16 Nov; current has 17 Nov too
+    kept["date"] = kept["date"].dt.strftime("%Y-%m-%d")
+    out, summary = readjust.restore_rows(current.reset_index(drop=True), kept, [("HR", "US"), ("NOPE", "US")])
+    hr = out[out["ticker"] == "HR"]
+    assert hr["close"].tolist() == [2.0] * 5 + [1.0]
+    assert hr["date"].is_monotonic_increasing and len(out) == 12
+    assert out[out["ticker"] == "ZZ"]["close"].tolist() == [5.0] * 6
+    s = summary.set_index("ticker")
+    assert s.loc["HR", "rows_kept"] == 5 and s.loc["HR", "rows_replaced"] == 5
+    assert s.loc["NOPE", "rows_kept"] == 0
+
+
+def test_plan_pinned_restores_then_adjusts_events_from_adjust_from_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The vendor's current history (wrong) and the kept copy (right, no 16 Nov dividend yet).
+    vendor = _bars("HR", [7.0, 7.0, 7.0, 7.0, 7.0, 7.0], [6.9, 6.9, 6.9, 6.9, 7.0, 7.0])
+    kept = _bars("HR", [20.0, 19.9, 19.8, 19.36, 19.1, 19.2], [20.0, 19.9, 19.8, 19.36, 19.1, 19.2])
+    for frame, name in ((vendor, "prices.parquet"), (kept, "copy.parquet")):
+        frame = frame.copy()
+        frame["date"] = frame["date"].dt.strftime("%Y-%m-%d")
+        frame.to_parquet(tmp_path / name)
+    pd.DataFrame(
+        {"ticker": ["HR", "HR"], "exchange": "US", "ex_date": ["2026-11-16", "2026-08-11"],
+         "dividend": [0.24, 0.24], "unadjusted_dividend": [0.24, 0.24]}
+    ).to_parquet(tmp_path / "dividends.parquet")
+    monkeypatch.setattr(readjust, "_output", lambda lane, kind: tmp_path / f"{kind}.parquet")
+    pin = readjust.Pin("HR", "US", "us_common", dt.date(2026, 9, 1), "kept")
+    con = duckdb.connect()
+    plan = readjust.plan_pinned(
+        con, "us_common", [pin], as_of=dt.date(2026, 11, 18), days=200, restore_from=tmp_path / "copy.parquet"
+    )
+    assert plan.restore_summary is not None and plan.restore_summary["rows_kept"].tolist() == [6]
+    assert plan.factors["ex_date"].tolist() == [pd.Timestamp("2026-11-16")]  # not 08-11 (before adjust_from)
+    readjust.apply_pinned(plan)
+    stored = pd.read_parquet(tmp_path / "prices.parquet")
+    assert stored["close"].tolist() == [20.0, 19.9, 19.8, 19.36, 19.1, 19.2]
+    assert stored["adjusted_close"].iloc[3] == pytest.approx(19.36 * (1 - 0.24 / 19.36))
+    again = readjust.plan_pinned(con, "us_common", [pin], as_of=dt.date(2026, 11, 18), days=200)
+    assert again.empty  # adjusted once: no longer stale
+
+
+def test_the_scheduler_does_not_admit_restore_from(tmp_path: Path) -> None:
+    from scheduler.commands import CommandValidationError, ValidationContext, default_registry
+
+    data = tmp_path / "data"
+    data.mkdir()
+    config = tmp_path / "datacli.toml"
+    config.write_text(f'[eodhd]\ndata_root = "{data.as_posix()}"\n', encoding="utf-8")
+    context = ValidationContext.current(_REPO_ROOT, Path(sys.executable), config, environment={})
+    with pytest.raises(CommandValidationError):
+        default_registry().validate("eodhd", "readjust", ["--restore-from", str(tmp_path), "--run"], context)
+    assert cli._without_option(["us_common", "--restore-from", "D", "--run"], "--restore-from") == ["us_common", "--run"]
+    assert cli._without_option(["--restore-from=D", "--run"], "--restore-from") == ["--run"]

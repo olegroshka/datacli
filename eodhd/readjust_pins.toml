@@ -1,0 +1,35 @@
+# Pairs `eodhd readjust` adjusts here instead of re-fetching (eodhd/readjust.py).
+#
+# A full re-fetch replaces a pair's whole history with EODHD's current one. For
+# the pairs below that history was checked against Yahoo and found wrong, while
+# the history stored before was right, so the stored history is kept: the
+# splits and dividends going ex on or after `adjust_from` are applied to it by
+# readjust itself, each earlier adjusted_close scaled by 1 - dividend / the last
+# close before the ex-date (a dividend) or 1 / split_ratio (a split), on the
+# ex-date EODHD's own lists give. Events before `adjust_from` are as stored.
+#
+# A manual `refresh --full-refresh` of a pinned pair brings EODHD's history back;
+# `readjust --restore-from <dir> --run` puts the kept one back from a copy of
+# the lane files (<dir>/<lane>.parquet). The copy of 2026-12-03 is in
+# btest/data/archive/eodhd_prices_before_readjust_20261203/.
+
+[[pin]]
+pair = "HR.US"
+lane = "us_common"
+adjust_from = 2026-09-01
+pinned_on = 2026-12-03
+reason = "EODHD's history fetched 2026-12-03 is another series before the 2022 merger (2018-06-01 close 25.81 on 2.2M shares; Yahoo and the kept history 27.48 on 722,300); Yahoo sides with the kept history on 240 of 245 changed returns"
+
+[[pin]]
+pair = "ADEA.US"
+lane = "us_common"
+adjust_from = 2026-09-01
+pinned_on = 2026-12-03
+reason = "EODHD's history fetched 2026-12-03 scales prices before the 2022-10 Xperi spin-off up by 2.3 and volume down by it (2018-06-01 close 73.14 on 449,518 shares; Yahoo's volume 1,035,209 is the kept history's); Yahoo sides with the kept history on 15 of 15 changed returns"
+
+[[pin]]
+pair = "CMRE.US"
+lane = "us_common"
+adjust_from = 2026-09-01
+pinned_on = 2026-12-03
+reason = "EODHD's closes fetched 2026-12-03 are a fifth of the traded ones until 2025 (2018-06-01 1.48; Yahoo and the kept history 7.40), which takes CMRE below the btest export's dollar-volume bar"

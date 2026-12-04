@@ -623,6 +623,13 @@ def cmd_readjust(argv: list[str]) -> int:
         help="Re-fetch at most N pairs per lane, oldest ex-date first.",
     )
     parser.add_argument(
+        "--restore-from",
+        metavar="DIR",
+        default=None,
+        help="Put the pinned pairs' history back from a copy of the lane files "
+        "(DIR/<lane>.parquet) before adjusting them; direct use only, not scheduled.",
+    )
+    parser.add_argument(
         "--run", action="store_true", help="Actually re-fetch (default: dry-run)."
     )
     args = parser.parse_args(argv)
@@ -636,12 +643,24 @@ def cmd_readjust(argv: list[str]) -> int:
 
     import duckdb
 
+    restore_dir = Path(args.restore_from) if args.restore_from else None
+    if restore_dir is not None and not restore_dir.is_dir():
+        parser.error(f"--restore-from: no directory {restore_dir}")
+    try:
+        pins = readjust.load_pins()
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
     con = duckdb.connect()
     as_of = date.today()
     specs_by_lane: dict[str, list[str]] = {}
+    pinned_plans: list = []
     print(f"readjust: ex-dates {as_of - timedelta(days=args.days)} to {as_of}")
     for lane in lanes:
-        judged = readjust.find_stale(con, lane, as_of=as_of, days=args.days)
+        judged = readjust.drop_pinned(
+            readjust.find_stale(con, lane, as_of=as_of, days=args.days), pins
+        )
         specs = readjust.stale_pairs(judged, args.limit)
         stale = judged[judged["stale"]]
         print(
@@ -654,15 +673,80 @@ def cmd_readjust(argv: list[str]) -> int:
             sample = " ".join(specs[:12]) + (" ..." if len(specs) > 12 else "")
             print(f"  {'':<16} {sample}")
             specs_by_lane[lane] = specs
+        if any(p.lane == lane for p in pins):
+            copy = restore_dir / f"{lane}.parquet" if restore_dir else None
+            plan = readjust.plan_pinned(
+                con,
+                lane,
+                pins,
+                as_of=as_of,
+                days=args.days,
+                restore_from=copy if copy is not None and copy.exists() else None,
+            )
+            _print_pinned(plan, pins)
+            if not plan.empty:
+                pinned_plans.append(plan)
     total = sum(len(s) for s in specs_by_lane.values())
-    if not total:
-        print("nothing to re-fetch")
+    if not total and not pinned_plans:
+        print("nothing to re-fetch or adjust")
         return 0
-    print(f"{total} pair(s), about {total} EODHD unit(s)")
+    if total:
+        print(f"{total} pair(s) to re-fetch, about {total} EODHD unit(s)")
     if not args.run:
-        print("dry-run only — re-run with --run to re-fetch (hits the paid EODHD API).")
+        print("dry-run only — re-run with --run to apply (re-fetching hits the paid EODHD API).")
+        return 0
+    for plan in pinned_plans:
+        readjust.apply_pinned(plan)
+        print(f"  {plan.lane}: pinned pairs written")
+        if plan.restored is not None and plan.lane in {"us_common", "us_etf", "us_extended"}:
+            tickers = ",".join(sorted(set(plan.restored["ticker"])))
+            # A fix fix-prices dropped while EODHD's history was in place does
+            # not come back with the rows (CMRE's 2025 spin-off, 2026-12-03).
+            print(f"  then re-check their price fixes: eodhd fix-prices --tickers {tickers} --run")
+    if not total:
         return 0
     return _print_and_run_steps(readjust_steps(specs_by_lane), run=True, keep_going=False)
+
+
+def _print_pinned(plan, pins) -> None:  # type: ignore[no-untyped-def]
+    """The restore and the local factors of one lane's pinned pairs."""
+    lane_pins = [p for p in pins if p.lane == plan.lane]
+    print(f"  {'':<16} pinned (adjusted here, never re-fetched): "
+          + " ".join(p.spec for p in lane_pins))
+    if plan.restore_summary is not None:
+        for r in plan.restore_summary.itertuples(index=False):
+            if r.rows_kept:
+                print(f"  {'':<16}   restore {r.ticker}.{r.exchange}: {r.rows_kept:,} rows "
+                      f"{r.first} to {r.last} from the copy (replacing {r.rows_replaced:,})")
+            else:
+                print(f"  {'':<16}   restore {r.ticker}.{r.exchange}: not in the copy, left as it is")
+    for f in plan.factors.itertuples(index=False):
+        what = []
+        if f.split_ratio == f.split_ratio:  # not NaN
+            what.append(f"split {f.split_ratio:g}")
+        if f.dividend == f.dividend:
+            what.append(f"dividend {f.dividend:g} on close {f.close_before:g}")
+        verdict = f"x{f.factor:.6f} before it" if f.factor == f.factor else "NOT applied (no sane factor)"
+        print(f"  {'':<16}   adjust {f.ticker}.{f.exchange} {_day(f.ex_date)}: "
+              f"{', '.join(what)} -> {verdict}")
+
+
+def _day(value) -> str:  # type: ignore[no-untyped-def]
+    return str(value)[:10]
+
+
+def _without_option(argv: list[str], name: str) -> list[str]:
+    """``argv`` without ``name VALUE`` / ``name=VALUE``."""
+    out: list[str] = []
+    skip = False
+    for arg in argv:
+        if skip:
+            skip = False
+        elif arg == name:
+            skip = True
+        elif not arg.startswith(name + "="):
+            out.append(arg)
+    return out
 
 
 def _print_and_run_steps(steps: list[Step], *, run: bool, keep_going: bool) -> int:
@@ -995,7 +1079,9 @@ def main(argv: list[str] | None = None) -> int:
     if command == "readjust":
         from scheduler.commands import direct_mutation_lock
 
-        with direct_mutation_lock("eodhd", "readjust", rest):
+        # --restore-from is direct-only (the scheduler does not admit it); the
+        # lock follows the rest of the line, so a --run restore holds the root.
+        with direct_mutation_lock("eodhd", "readjust", _without_option(rest, "--restore-from")):
             return cmd_readjust(rest)
     if command == "fix-prices":
         from scheduler.commands import direct_mutation_lock
