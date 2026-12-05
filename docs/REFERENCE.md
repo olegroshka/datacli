@@ -41,7 +41,7 @@ Run any command with `--help` for its full options.
 | Command | What it does | Direct entry point |
 |---|---|---|
 | `fetch` / `refresh [lanes] [--fast] [--run]` `$` | Download / top up data (dry-run unless `--run`) | `eodhd/cli.py refresh` |
-| `readjust [lanes] [--days N] [--limit N] [--restore-from DIR] [--run]` `$` | Re-fetch the price history of pairs whose `adjusted_close` misses a split or dividend that went ex in the last N days (the fast refresh never re-scales history); one unit per pair. Pairs pinned in `eodhd/readjust_pins.toml` are adjusted locally instead; `--restore-from` puts their kept history back | `eodhd/cli.py readjust` |
+| `readjust [lanes] [--days N] [--limit N] [--restore-from DIR] [--guard-from DIR] [--run]` `$` | Re-fetch the price history of pairs whose `adjusted_close` misses a split or dividend that went ex in the last N days (the fast refresh never re-scales history); one unit per pair. A re-fetch whose ratio flips, whose returns move away from its events, or that loses dates is rejected: the stored history stays and the event is applied locally. Pairs pinned in `eodhd/readjust_pins.toml` are adjusted locally instead; `--restore-from` puts their kept history back; `--guard-from` judges the current histories against a copy as re-fetches | `eodhd/cli.py readjust` |
 | `probe TICKER…` `$` | Ad-hoc availability probe; caches raw payloads under `<data-root>/probe_cache/`, never touches lane outputs | `eodhd/cli.py probe` |
 | `macro fetch [--run]` | Pull FRED (needs `FRED_API_KEY`) + EODHD macro series (`$`) | `python -m macro.cli fetch` |
 | `sec fetch [--limit N] [--full] --run` | Download the SEC's Form 13F data-set archives (public, no key, needs `SEC_USER_AGENT`; 20 to 100 MB each) | `python -m sec.cli fetch` |

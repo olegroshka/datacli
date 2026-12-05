@@ -33,3 +33,10 @@ lane = "us_common"
 adjust_from = 2026-09-01
 pinned_on = 2026-12-03
 reason = "EODHD's closes fetched 2026-12-03 are a fifth of the traded ones until 2025 (2018-06-01 1.48; Yahoo and the kept history 7.40), which takes CMRE below the btest export's dollar-volume bar"
+
+[[pin]]
+pair = "FCHL.US"
+lane = "us_extended"
+adjust_from = 2026-12-01
+pinned_on = 2026-12-05
+reason = "EODHD's history fetched 2026-12-04 garbles the 1-for-200 reverse split of 2026-12-03: closes divided by 200 and rounded to four decimals on most days (2026-11-02 0.005; Yahoo and the kept history 1.00), the adjusted/close ratio flipping between 1 and 200 in November; Yahoo sides with the kept history on 87 of 87 changed returns, and Alpaca's history (from 2025-09) is too short for fix-prices to judge"

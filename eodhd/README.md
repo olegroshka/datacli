@@ -379,8 +379,56 @@ Yahoo, and FCHL (`us_extended`) came back with its 1-for-200 reverse split of
 some days), where the stored ones were right. Alpaca's FCHL starts 2025-09, too
 short for `fix-prices` to judge.
 
+**The re-fetch guard.** The audit above covered only the btest export's US
+stocks. Across the five lanes the catch-up did worse: against the copy taken
+before it, 494 re-fetched pairs had six or more daily returns moved by over a
+point away from any event, and of the 163 with 31 or more, Yahoo sided with the
+stored history for 123, mostly ETFs and European listings (IDAR.LSE, FLRT,
+PLBC). Most of those re-fetches carry an `adjusted_close / close` ratio that
+flips between two values from one bar to the next (FLRT 0.66213 on traded days,
+0.68654 on days without volume; FCHL's between 1 and 200), a fake move each
+time; a correct adjustment steps at an event and stays. So since 2026-12-05
+`readjust --run` copies each pair's rows before re-fetching it and judges the
+re-fetched history against them on the dates both have (`judge_refetch`): it is
+rejected when its ratio flips on 3 or more bars than the stored one's, or 20 or
+more daily adjusted returns moved by over 1% outside 8 days before to 4 days
+after the pair's events, or 5 or more stored dates are gone. A rejected pair
+keeps its stored history with its events in the window applied here, as a
+pinned pair, and EODHD's rows go to `<eodhd root>/_readjust/rejected/`. On the
+catch-up this rejects about 320 of 3,842 re-fetches, an estimated 250 of them
+worse than the stored history and 50 better: a wrong rejection keeps the history
+the pair had for years, a wrong acceptance corrupts it. The stored history is
+EODHD's too, as it was at the pair's first download plus the bulk's daily bars,
+and not always right (HUN's closes before 2014 were ten times too high until the
+catch-up; TNK's 2019 reverse split was inverted, a +690% day).
+
+A London dividend applied here is read in pounds or pence, whichever is nearer
+the step EODHD's re-fetched rows put on it, averaged over six bars each side
+(CLDN 0.2384 "GBP" on a 389p close: x100); without such a step of at least 0.1%
+it is read as listed. Neither EODHD's dividend currency nor its ticker list's is
+reliable for this.
+
+Repair of 2026-12-05: `readjust --days 72 --guard-from` the pre-catch-up copy
+judged the 4,058 pairs that differed from it as re-fetches and put back 340
+(us_common 30, uk_eu 110, us_etf 62, us_extended 8, uk_eu_etf 130), their events
+since 09-24 applied here. Yahoo, asked about all 340, sided with the stored
+history for 218, with EODHD's for 50, and was split on 30; the 39 where it
+favoured EODHD's on five or more days (SUPN, CDM1, ITP among them) and TNK were
+re-fetched again with `refresh --full-refresh`. `fix-prices --tickers` on the
+101 US pairs re-made 5,791 fix rows the restored histories need. Ratio flips
+fell from 9,605 bars to 3,370 in `uk_eu_etf` (3,034 before the catch-up) and from
+3,464 to 1,634 in `us_etf`. The lane files before the repair are in
+`btest/data/archive/eodhd_prices_before_guard_20261205/`. Both versions stay
+flawed for a few (INVE-A.ST and some penny stocks: jumps over 50% in the stored
+history, worse dividends in EODHD's).
+
+```powershell
+uv run python eodhd/cli.py readjust --days 72 --guard-from ..\btest\data\archive\eodhd_prices_before_readjust_20261203   # dry run
+```
+
 **Pinned pairs.** `eodhd/readjust_pins.toml` lists the pairs whose stored history
-is kept (HR, ADEA, CMRE since 2026-12-03, each with the evidence). `readjust`
+is kept (HR, ADEA, CMRE since 2026-12-03, FCHL since 2026-12-05, each with the
+evidence). `readjust`
 never re-fetches them; their splits and dividends going ex on or after the pin's
 `adjust_from` are applied by readjust itself, every earlier `adjusted_close`
 scaled by `1 - dividend / last close before the ex-date` or `1 / split_ratio`,

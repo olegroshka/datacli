@@ -600,8 +600,10 @@ def cmd_readjust(argv: list[str]) -> int:
         "stored history when a split or dividend goes ex, so adjusted_close misses "
         "it. This finds the pairs whose bars around a recent ex-date show no "
         "adjustment and re-fetches their price history per ticker (one EODHD unit "
-        "each). Prints the plan and does nothing unless --run is given. See "
-        "eodhd/readjust.py for the rules.",
+        "each). A re-fetched history that its ratio flipping, returns moved away "
+        "from its events or lost dates show to be garbled is rejected: the stored "
+        "history stays and the event is applied here. Prints the plan and does "
+        "nothing unless --run is given. See eodhd/readjust.py for the rules.",
     )
     eligible = readjust.eligible_lanes()
     parser.add_argument(
@@ -630,6 +632,14 @@ def cmd_readjust(argv: list[str]) -> int:
         "(DIR/<lane>.parquet) before adjusting them; direct use only, not scheduled.",
     )
     parser.add_argument(
+        "--guard-from",
+        metavar="DIR",
+        default=None,
+        help="Judge the pairs whose history differs from a copy of the lane files "
+        "(DIR/<lane>.parquet) as re-fetches, and put the copy's history back where "
+        "the re-fetch guard rejects them; no re-fetch. Direct use only, not scheduled.",
+    )
+    parser.add_argument(
         "--run", action="store_true", help="Actually re-fetch (default: dry-run)."
     )
     args = parser.parse_args(argv)
@@ -646,6 +656,11 @@ def cmd_readjust(argv: list[str]) -> int:
     restore_dir = Path(args.restore_from) if args.restore_from else None
     if restore_dir is not None and not restore_dir.is_dir():
         parser.error(f"--restore-from: no directory {restore_dir}")
+    guard_dir = Path(args.guard_from) if args.guard_from else None
+    if guard_dir is not None and not guard_dir.is_dir():
+        parser.error(f"--guard-from: no directory {guard_dir}")
+    if guard_dir is not None and restore_dir is not None:
+        parser.error("--guard-from and --restore-from are separate runs")
     try:
         pins = readjust.load_pins()
     except ValueError as exc:
@@ -654,6 +669,8 @@ def cmd_readjust(argv: list[str]) -> int:
 
     con = duckdb.connect()
     as_of = date.today()
+    if guard_dir is not None:
+        return _guard_from_copy(con, readjust, lanes, pins, guard_dir, as_of=as_of, days=args.days, run=args.run)
     specs_by_lane: dict[str, list[str]] = {}
     pinned_plans: list = []
     print(f"readjust: ex-dates {as_of - timedelta(days=args.days)} to {as_of}")
@@ -696,16 +713,88 @@ def cmd_readjust(argv: list[str]) -> int:
         print("dry-run only — re-run with --run to apply (re-fetching hits the paid EODHD API).")
         return 0
     for plan in pinned_plans:
-        readjust.apply_pinned(plan)
+        readjust.apply_kept(plan)
         print(f"  {plan.lane}: pinned pairs written")
-        if plan.restored is not None and plan.lane in {"us_common", "us_etf", "us_extended"}:
-            tickers = ",".join(sorted(set(plan.restored["ticker"])))
-            # A fix fix-prices dropped while EODHD's history was in place does
-            # not come back with the rows (CMRE's 2025 spin-off, 2026-12-03).
-            print(f"  then re-check their price fixes: eodhd fix-prices --tickers {tickers} --run")
+        if plan.restored is not None:
+            _fix_prices_hint(plan.lane, plan.restored)
     if not total:
         return 0
-    return _print_and_run_steps(readjust_steps(specs_by_lane), run=True, keep_going=False)
+    steps = readjust_steps(specs_by_lane)
+    fetch, finish = steps[:-1], steps[-1:]
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="readjust_") as tmp:
+        kept: dict[str, Path] = {}
+        for lane, specs in specs_by_lane.items():
+            kept[lane] = Path(tmp) / f"{lane}.parquet"
+            readjust.snapshot_rows(con, readjust._output(lane, "prices"), _pairs(specs), kept[lane])
+        rc = _print_and_run_steps(fetch, run=True, keep_going=False)
+        print("re-fetch guard: each re-fetched history against the one stored before it")
+        stamp = time.strftime("%Y%m%dT%H%M%S")
+        for lane, specs in specs_by_lane.items():
+            _guard_lane(
+                con, readjust, lane, _pairs(specs), kept[lane],
+                as_of=as_of, days=args.days, run=True, stamp=stamp, hint=False,
+            )
+    finished = _print_and_run_steps(finish, run=True, keep_going=False)
+    return rc or finished
+
+
+def _pairs(specs: list[str]) -> list[tuple[str, str]]:
+    """``TICKER.EXCHANGE`` specs as (ticker, exchange) pairs."""
+    out = []
+    for spec in specs:
+        ticker, _, exchange = spec.rpartition(".")
+        out.append((ticker, exchange))
+    return out
+
+
+def _guard_lane(con, readjust, lane, pairs, kept, *, as_of, days, run, stamp, hint):  # type: ignore[no-untyped-def]
+    """Judge ``pairs``' current history against ``kept`` (their rows before a
+    re-fetch) and, with ``run``, put the stored history back where it is rejected."""
+    events = readjust.load_events(con, lane, as_of - timedelta(days=days), as_of)
+    verdicts = readjust.check_refetch(con, lane, kept, pairs, events)
+    rejected = verdicts[verdicts["reject"]]
+    print(f"  {lane:<16} {len(verdicts):>6} re-fetched  {len(rejected):>5} rejected (stored history kept)")
+    for r in rejected.itertuples(index=False):
+        print(f"  {'':<16}   {r.ticker}.{r.exchange}: {r.why}")
+    if rejected.empty or not run:
+        return rejected
+    bad = list(zip(rejected["ticker"], rejected["exchange"]))
+    saved = readjust.save_rejected(con, lane, bad, stamp)
+    plan = readjust.plan_rejected(con, lane, bad, kept, as_of=as_of, days=days)
+    _print_factors(plan)
+    readjust.apply_kept(plan)
+    print(f"  {'':<16}   stored history put back; EODHD's rejected rows are in {saved}")
+    if hint and plan.restored is not None:
+        _fix_prices_hint(lane, plan.restored)
+    return rejected
+
+
+def _guard_from_copy(con, readjust, lanes, pins, folder, *, as_of, days, run) -> int:  # type: ignore[no-untyped-def]
+    """``readjust --guard-from``: the pairs that differ from the copy, judged as re-fetches."""
+    pinned = {(p.lane, p.pair) for p in pins}
+    print(f"re-fetch guard against {folder} (events {as_of - timedelta(days=days)} to {as_of})")
+    stamp = time.strftime("%Y%m%dT%H%M%S")
+    for lane in lanes:
+        copy = folder / f"{lane}.parquet"
+        prices = readjust._output(lane, "prices")
+        if not copy.exists() or prices is None or not prices.exists():
+            print(f"  {lane:<16} no copy or no price file; skipped")
+            continue
+        pairs = [pair for pair in readjust.changed_pairs(con, copy, prices) if (lane, pair) not in pinned]
+        _guard_lane(con, readjust, lane, pairs, copy, as_of=as_of, days=days, run=run, stamp=stamp, hint=True)
+    if not run:
+        print("dry-run only — re-run with --run to put the copy's history back where rejected.")
+    return 0
+
+
+def _fix_prices_hint(lane: str, restored) -> None:  # type: ignore[no-untyped-def]
+    """A fix fix-prices dropped while EODHD's history was in place does not come
+    back with the rows (CMRE's 2025 spin-off, 2026-12-03)."""
+    if lane in {"us_common", "us_etf", "us_extended"}:
+        tickers = ",".join(sorted(set(restored["ticker"])))
+        print(f"  then re-check their price fixes: eodhd fix-prices --tickers {tickers} --run")
 
 
 def _print_pinned(plan, pins) -> None:  # type: ignore[no-untyped-def]
@@ -720,12 +809,18 @@ def _print_pinned(plan, pins) -> None:  # type: ignore[no-untyped-def]
                       f"{r.first} to {r.last} from the copy (replacing {r.rows_replaced:,})")
             else:
                 print(f"  {'':<16}   restore {r.ticker}.{r.exchange}: not in the copy, left as it is")
+    _print_factors(plan)
+
+
+def _print_factors(plan) -> None:  # type: ignore[no-untyped-def]
+    """The local factor of each stale event of ``plan``."""
     for f in plan.factors.itertuples(index=False):
         what = []
         if f.split_ratio == f.split_ratio:  # not NaN
             what.append(f"split {f.split_ratio:g}")
         if f.dividend == f.dividend:
-            what.append(f"dividend {f.dividend:g} on close {f.close_before:g}")
+            unit = f" (x{f.scale:g}: pounds on pence)" if f.scale == 100 else (f" (x{f.scale:g})" if f.scale != 1 else "")
+            what.append(f"dividend {f.dividend:g}{unit} on close {f.close_before:g}")
         verdict = f"x{f.factor:.6f} before it" if f.factor == f.factor else "NOT applied (no sane factor)"
         print(f"  {'':<16}   adjust {f.ticker}.{f.exchange} {_day(f.ex_date)}: "
               f"{', '.join(what)} -> {verdict}")
@@ -1079,9 +1174,10 @@ def main(argv: list[str] | None = None) -> int:
     if command == "readjust":
         from scheduler.commands import direct_mutation_lock
 
-        # --restore-from is direct-only (the scheduler does not admit it); the
-        # lock follows the rest of the line, so a --run restore holds the root.
-        with direct_mutation_lock("eodhd", "readjust", _without_option(rest, "--restore-from")):
+        # --restore-from and --guard-from are direct-only (the scheduler does not
+        # admit them); the lock follows the rest of the line, so a --run holds the root.
+        lock_argv = _without_option(_without_option(rest, "--restore-from"), "--guard-from")
+        with direct_mutation_lock("eodhd", "readjust", lock_argv):
             return cmd_readjust(rest)
     if command == "fix-prices":
         from scheduler.commands import direct_mutation_lock
