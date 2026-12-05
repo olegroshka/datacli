@@ -192,10 +192,16 @@ it, and the test; then search for the same pattern elsewhere.
     Yahoo's prints bounce between 0.051 and 0.12. On 2026-11-19 the close rule
     *and* the adjustment rule fired, rescaling 4.8 years of adjusted history by
     0.425 with no corporate action. That is why `--referees auto` is Alpaca
-    alone, with Yahoo only as fallback (`d30cc6ab`). **Check whether the same
-    close-rule/adjustment-rule interaction can fire with Alpaca alone.** If it
-    can, it is a live defect in the stored overlay. Count the overlay's "close"
-    fix days that coincide with the end of an adjustment segment.
+    alone, with Yahoo only as fallback (`d30cc6ab`). The same shape (a close
+    fix plus the history before it rescaled by the same factor) appears on 53
+    days in 51 pairs of the live overlay. Checked on 2026-12-05, they are split
+    days the vendor printed in old units, mostly leveraged ETFs: the corrected
+    adjusted returns within 10 days match Alpaca on 50 of 52 days and Yahoo on
+    38 of 41, against 4 for the vendor's. The exceptions are VRE 2026-05-21
+    and BKHAR 2025-12-02, off by about 0.5 (log) in both versions, and KDNY
+    2018, which had no referee data. The check is in `clash_live*.csv` (see
+    "Trial data"). So the defect needs a single-referee day. Confirm this
+    independently, and look for other ways the rules interact.
 
 ## Decisions to judge (made 2026-12-05, not yet independently reviewed)
 
@@ -266,6 +272,26 @@ The two-referee trial outputs, copied out of the session scratch (under
 Compare them with the live overlay
 `btest/data/raw/eodhd/_fixes/us_daily_prices.parquet` (Alpaca alone, 558,878
 rows) and its checks `us_daily_checks.parquet`.
+
+The full sweep against the live overlay (2026-12-05):
+
+| | Live (Alpaca alone) | Both referees |
+|---|---|---|
+| Pairs fixed | 4,261 | 4,306 |
+| Fix rows | 558,878 | 506,370 |
+| Tail placeholders dropped | 117,502 | 78,152 |
+| Do-no-harm rejects | 17,129 | 17,128 |
+
+- Of the 475,607 fix rows the two runs share, 475,586 are identical.
+- **94 pairs lose all their fixes** with both referees (47,455 rows). The
+  biggest are spin-off names where Alpaca adjusts and Yahoo does not (CMCT,
+  LGND, CMRE, DHR, PSHG, KBA, BGMS, FURY).
+- **139 pairs gain fixes** (26,473 rows). 24,170 of those rows rest on Yahoo
+  alone, which is DRCT's risk class. In all, 32,549 rows over 122 pairs rest on
+  Yahoo alone.
+- The tail-placeholder drop shrinks because Yahoo shows OTC trading after
+  Alpaca's last day. Whether those vendor tail bars are real prices is
+  unresolved.
 
 ## Method
 
