@@ -1,13 +1,19 @@
-"""Find the pairs whose stored price history misses a recent split or dividend.
+"""Apply the splits and dividends the stored price history misses, here.
 
 The fast (bulk) refresh appends each new bar with that day's vendor adjustment
 (``adjusted_close`` equals ``close`` on the newest bar) and never re-scales the
 stored history when a split or dividend goes ex. Since 2026-10-03, when the daily
 job became bulk-only, every split and dividend stayed out of ``adjusted_close``
-until the pair's history was fetched again (MSFT's 2026-11-19 dividend, HYG's
-monthly ones, RIME's 1:10 reverse split of 2026-11-23). ``eodhd readjust`` finds
-those pairs and re-fetches their price history per ticker, so the vendor's own
-adjustment replaces the stale one.
+(MSFT's 2026-11-19 dividend, HYG's monthly ones, RIME's 1:10 reverse split of
+2026-11-23). ``eodhd readjust`` finds those pairs and applies each missing event
+to the stored history from EODHD's own split and dividend lists: every earlier
+``adjusted_close`` scaled by ``1 - dividend / close`` (the last close before the
+ex-date, the unadjusted amount) or ``1 / split_ratio``. Closes, volumes and the
+bars themselves are not touched, and nothing is fetched.
+
+Until 2026-12-05 it re-fetched the pair's whole price history instead, to get
+EODHD's own adjustment, and that replaced histories that were right with
+EODHD's current ones, often garbled (the guard below; the 2026-12-03 catch-up).
 
 A pair is stale on an ex-date when its stored bars do not show the adjustment:
 
@@ -26,15 +32,21 @@ A pair is stale on an ex-date when its stored bars do not show the adjustment:
 
 An ex-date with no stored bar on or after it (not traded since) or no bar before
 it is not judged; a name that did not trade on the ex-date is judged on its next
-bar. A re-fetch the vendor has not caught up with leaves the pair
-stale, and it is tried again on the next run while the ex-date is in the window.
+bar. An event applied here steps the ratio, so the pair is not stale on the next
+run; one that is not applied stays stale while its ex-date is in the window.
 
-Pinned pairs (``readjust_pins.toml``) are never re-fetched: EODHD's current
-history of them was found wrong where the stored one was right. Their stale
-events from the pin's ``adjust_from`` on are applied here instead, each earlier
-``adjusted_close`` scaled by ``1 - dividend / close`` (the last close before the
-ex-date, the unadjusted amount) or ``1 / split_ratio``. ``restore_rows`` puts a
-pinned pair's history back from a copy of the lane file.
+A London dividend is applied only in a unit the pair's own history shows:
+EODHD lists some in pounds on prices in pence (CLDN.LSE 0.2384 "GBP" on a 389p
+close), neither its dividend currency nor its ticker list's being reliable. The
+unit is the one EODHD's adjustment of the pair's last earlier dividends
+implies (``history_scales``: on 31,314 London dividends of 2016-2026 it agreed
+with the event's own adjustment on all but 72); a dividend no earlier one shows
+the unit of is not applied and is listed.
+
+Pinned pairs (``readjust_pins.toml``) only start from the pin's ``adjust_from``,
+and ``restore_rows`` puts their history back from a copy of the lane file
+(``--restore-from``): EODHD's current history of them was found wrong where the
+stored one was right.
 
 A re-fetch replaces the pair's whole history with EODHD's current one, which is
 often worse than the stored one (2026-12-03 catch-up, checked against Yahoo: of
@@ -47,7 +59,8 @@ the one stored before it and rejects it when, on the dates both have, its ratio
 flips on ``GUARD_FLIPS`` or more bars than the stored one's, or ``GUARD_CHANGED``
 or more daily adjusted returns moved by over ``GUARD_MOVE`` outside the windows
 of the pair's events, or ``GUARD_LOST`` stored dates are gone. A rejected pair
-keeps its stored history and gets the event applied here, as a pinned one.
+keeps its stored history and gets the event applied here. readjust no longer
+re-fetches; ``--guard-from`` still judges the lane files against a copy so.
 """
 
 from __future__ import annotations
@@ -111,6 +124,15 @@ PENCE_EXCHANGES = frozenset({"LSE"})
 PENCE_SCALES = (1.0, 100.0, 0.01)
 #: Bars averaged on each side of an event to read EODHD's step on it.
 STEP_BARS = 6
+#: A dividend or small split that takes more than this share off the price is
+#: applied only if the first traded close from the ex-date fell by at least half as much (DRAL
+#: listed 6.32 on a 12.16 close on 2026-09-24 and did not fall; ELME's 1.74 on
+#: 1.77 on 10-23 was its liquidation, the close fell to 0.04).
+BIG_EVENT = 0.10
+#: Earlier dividends of a pair whose units decide a London dividend's.
+HISTORY_VOTES = 4
+#: How far back a pair's earlier dividends are read for their units.
+HISTORY_FROM = date(2010, 1, 1)
 
 Pair = tuple[str, str]
 
@@ -324,32 +346,47 @@ def stale_pairs(judged: pd.DataFrame, limit: int | None = None) -> list[str]:
     return specs[:limit] if limit is not None else specs
 
 
-def drop_pinned(judged: pd.DataFrame, pins: Sequence[Pin]) -> pd.DataFrame:
-    """``judged`` without the pinned pairs (those are never re-fetched)."""
-    pinned = {p.pair for p in pins}
-    if not pinned or judged.empty:
+def drop_before_pins(judged: pd.DataFrame, pins: Sequence[Pin]) -> pd.DataFrame:
+    """``judged`` without the pinned pairs' events before the pin's ``adjust_from``
+    (the history kept for them already holds those)."""
+    starts = {p.pair: pd.Timestamp(p.adjust_from) for p in pins}
+    if not starts or judged.empty:
         return judged
-    keep = [(t, x) not in pinned for t, x in zip(judged["ticker"], judged["exchange"])]
+    keep = [
+        (t, x) not in starts or pd.Timestamp(e) >= starts[(t, x)]
+        for t, x, e in zip(judged["ticker"], judged["exchange"], judged["ex_date"])
+    ]
     return judged[keep]
 
 
-def load_dividend_amounts(con: Any, lane: str, since: date, until: date) -> pd.DataFrame:
-    """Unadjusted dividend per (ticker, exchange, ex_date) in [since, until].
+def load_dividend_amounts(
+    con: Any, lane: str, since: date, until: date, pairs: Sequence[Pair] | None = None
+) -> pd.DataFrame:
+    """Unadjusted dividend per (ticker, exchange, ex_date) in [since, until], of
+    ``pairs`` only when given.
 
     Amounts within ``SAME_AMOUNT`` of one another on one day count once.
     """
     columns = ["ticker", "exchange", "ex_date", "dividend"]
     path = _output(lane, "dividends")
-    if path is None or not path.exists():
+    if path is None or not path.exists() or (pairs is not None and not pairs):
         return pd.DataFrame(columns=columns)
-    rows = con.execute(
-        "SELECT DISTINCT ticker, exchange, TRY_CAST(ex_date AS DATE) AS ex_date, "
-        "coalesce(TRY_CAST(unadjusted_dividend AS DOUBLE), TRY_CAST(dividend AS DOUBLE)) "
-        "AS amount "
-        f"FROM read_parquet('{path.as_posix()}') "
-        "WHERE TRY_CAST(ex_date AS DATE) BETWEEN $since AND $until",
-        {"since": since, "until": until},
-    ).df()
+    join = ""
+    if pairs is not None:
+        con.register("_readjust_div_pairs", pd.DataFrame(list(pairs), columns=["ticker", "exchange"]))
+        join = "JOIN _readjust_div_pairs k USING (ticker, exchange) "
+    try:
+        rows = con.execute(
+            "SELECT DISTINCT ticker, exchange, TRY_CAST(ex_date AS DATE) AS ex_date, "
+            "coalesce(TRY_CAST(unadjusted_dividend AS DOUBLE), TRY_CAST(dividend AS DOUBLE)) "
+            "AS amount "
+            f"FROM read_parquet('{path.as_posix()}') {join}"
+            "WHERE TRY_CAST(ex_date AS DATE) BETWEEN $since AND $until",
+            {"since": since, "until": until},
+        ).df()
+    finally:
+        if pairs is not None:
+            con.unregister("_readjust_div_pairs")
     rows = rows[rows["amount"] > 0]
     out = []
     for (ticker, exchange, ex_date), group in rows.groupby(
@@ -375,47 +412,155 @@ def local_factors(
     the pairs' stored bars. A split gives ``1 / split_ratio``, a dividend
     ``1 - dividend / close`` with the last close before the ex-date; a day with
     both gives the product. An event that would give no factor in (0, 1] for a
-    dividend, or none at all, keeps ``factor`` NaN and is not applied.
-    ``scales`` multiplies an event's dividend first (``dividend_scales``: 100 for
-    pounds on a pence close). Columns: ticker, exchange, ex_date, split_ratio,
-    dividend (as listed), close_before, scale, factor.
+    dividend, or none at all, keeps ``factor`` NaN and is not applied, as does
+    one that is not a large split (those are judged by their move already) and
+    takes more than ``BIG_EVENT`` off the price while the close on the first
+    traded bar on or after the ex-date fell by less than half of that.
+    ``scales`` multiplies an event's dividend first (``history_scales``: 100 for
+    pounds on a pence close); a NaN scale (unit unknown) leaves it unapplied.
+    Columns: ticker, exchange, ex_date, split_ratio, dividend (as listed),
+    close_before, scale, factor, note (why an event is not applied).
     """
-    columns = ["ticker", "exchange", "ex_date", "split_ratio", "dividend", "close_before", "scale", "factor"]
+    columns = ["ticker", "exchange", "ex_date", "split_ratio", "dividend", "close_before", "scale", "factor", "note"]
     if stale.empty:
         return pd.DataFrame(columns=columns)
-    b = bars.copy()
-    b["date"] = pd.to_datetime(b["date"])
-    b = b[b["close"] > 0].sort_values("date")
-    d = dividends.copy()
-    d["ex_date"] = pd.to_datetime(d["ex_date"])
-    out = []
-    for ev in stale.itertuples(index=False):
-        ex = pd.Timestamp(ev.ex_date)
-        before = b[(b["ticker"] == ev.ticker) & (b["exchange"] == ev.exchange) & (b["date"] < ex)]
-        close_before = float(before["close"].iloc[-1]) if len(before) else float("nan")
-        amount = d.loc[
-            (d["ticker"] == ev.ticker) & (d["exchange"] == ev.exchange) & (d["ex_date"] == ex),
-            "dividend",
-        ].sum()
-        ratio = ev.split_ratio
-        scale = (scales or {}).get((ev.ticker, ev.exchange, ex), 1.0)
-        factor = 1.0
-        applied = False
-        if pd.notna(ratio) and ratio > 0:
-            factor /= ratio
-            applied = True
-        if amount > 0:
-            keep = 1 - scale * amount / close_before if close_before > 0 else float("nan")
-            if not 0 < keep <= 1:
-                factor = float("nan")
-            else:
-                factor *= keep
-                applied = True
-        out.append(
-            (ev.ticker, ev.exchange, ex, ratio, amount or float("nan"), close_before, scale,
-             factor if applied else float("nan"))
-        )
-    return pd.DataFrame(out, columns=columns)
+    e = _keyed(stale[["ticker", "exchange", "ex_date", "split_ratio"]], "ex_date")
+    e["_order"] = range(len(e))
+    b = _keyed(bars.loc[bars["close"] > 0, ["ticker", "exchange", "date", "close"]], "date")
+    b = b.rename(columns={"close": "close_before"})
+    e = pd.merge_asof(
+        e.sort_values("ex_date"), b.sort_values("date"), left_on="ex_date", right_on="date",
+        by=["ticker", "exchange"], direction="backward", allow_exact_matches=False,
+    ).drop(columns="date")
+    # The first traded bar on or after the ex-date (ELME's ex-date bar repeats the
+    # last close without volume; the liquidation shows on the next one).
+    traded = bars["close"] > 0
+    if "volume" in bars.columns:
+        traded &= bars["volume"].fillna(0) > 0
+    on = _keyed(bars.loc[traded, ["ticker", "exchange", "date", "close"]], "date").rename(columns={"close": "close_on"})
+    e = pd.merge_asof(
+        e.sort_values("ex_date"), on.sort_values("date"),
+        left_on="ex_date", right_on="date", by=["ticker", "exchange"], direction="forward",
+    ).drop(columns="date")
+    if dividends.empty:
+        e["dividend"] = np.nan
+    else:
+        d = _keyed(dividends[["ticker", "exchange", "ex_date", "dividend"]], "ex_date")
+        d = d.groupby(["ticker", "exchange", "ex_date"], as_index=False)["dividend"].sum()
+        e = e.merge(d, on=["ticker", "exchange", "ex_date"], how="left")
+    e = e.sort_values("_order").reset_index(drop=True)
+    scales = scales or {}
+    e["scale"] = [scales.get((t, x, pd.Timestamp(d)), 1.0) for t, x, d in zip(e["ticker"], e["exchange"], e["ex_date"])]
+    ratio = e["split_ratio"].to_numpy(dtype=float)
+    amount = e["dividend"].fillna(0).to_numpy(dtype=float)
+    close = e["close_before"].to_numpy(dtype=float)
+    scale = e["scale"].to_numpy(dtype=float)
+    is_split = np.nan_to_num(ratio, nan=0.0) > 0
+    is_div = amount > 0
+    with np.errstate(divide="ignore", invalid="ignore"):
+        keep = 1 - scale * amount / close
+        factor = np.where(is_split, 1 / ratio, 1.0)
+    sane = (keep > 0) & (keep <= 1)
+    factor = np.where(is_div, np.where(sane, factor * keep, np.nan), factor)
+    factor = np.where(is_split | is_div, factor, np.nan)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        big_split = is_split & (np.abs(np.log(np.where(is_split, ratio, 1.0))) >= BIG_SPLIT)
+        fell = e["close_on"].to_numpy(dtype=float) / close - 1
+    takes = 1 - factor
+    unconfirmed = ~big_split & (takes > BIG_EVENT) & ~(fell <= -takes / 2)
+    factor = np.where(unconfirmed, np.nan, factor)
+    e["factor"] = factor
+    e["note"] = np.select(
+        [is_div & np.isnan(scale), is_div & ~(close > 0), is_div & ~sane, ~(is_split | is_div), unconfirmed],
+        ["pounds or pence unknown", "no close before the ex-date", "no sane factor", "no amount or ratio",
+         "the close did not fall by half of it"],
+        default="",
+    )
+    e["dividend"] = e["dividend"].where(is_div)
+    return e[columns]
+
+
+def _keyed(frame: pd.DataFrame, when: str) -> pd.DataFrame:
+    """``frame`` with string pair keys and ``when`` as datetime64[ns], for merges."""
+    out = frame.copy()
+    out["ticker"] = out["ticker"].astype(str).astype(object)
+    out["exchange"] = out["exchange"].astype(str).astype(object)
+    out[when] = pd.to_datetime(out[when]).astype("datetime64[ns]")
+    return out
+
+
+def _event_step(log_ratio: np.ndarray, on: int) -> float | None:
+    """The step (as a price ratio) a history's ``adjusted_close / close`` takes
+    across the event whose first bar on or after the ex-date is ``on``: the mean
+    log ratio over ``STEP_BARS`` bars ending ``EARLY_BARS`` + 1 bars before it,
+    less that over ``STEP_BARS`` bars from it (EODHD steps some dividends early;
+    a ratio flipping between two values does not decide it). None without bars
+    for it or without a step of at least ``GUARD_STEP``."""
+    last_before = on - EARLY_BARS - 1
+    if last_before < 0 or on >= len(log_ratio):
+        return None
+    before = log_ratio[max(0, last_before - STEP_BARS + 1) : last_before + 1].mean()
+    after = log_ratio[on : on + STEP_BARS].mean()
+    step = math.exp(before - after)
+    return step if 0 < step < math.exp(-GUARD_STEP) else None
+
+
+def _nearest_scale(amount: float, close: float, step: float, within: float | None = None) -> float | None:
+    """The scale of ``PENCE_SCALES`` whose yield ``scale * amount / close`` is
+    nearest (in logs) the one ``step`` shows; None if none is sane, or none is
+    within a factor ``exp(within)`` of it."""
+    if not (amount > 0 and close > 0):
+        return None
+    target = math.log(1 - step)
+    sane = [s for s in PENCE_SCALES if 0 < s * amount / close < 1]
+    if not sane:
+        return None
+    best = min(sane, key=lambda s: abs(math.log(s * amount / close) - target))
+    if within is not None and abs(math.log(best * amount / close) - target) >= within:
+        return None
+    return best
+
+
+def history_scales(
+    stale: pd.DataFrame, history: pd.DataFrame, bars: pd.DataFrame
+) -> dict[tuple[str, str, pd.Timestamp], float]:
+    """Pounds or pence from the pair's own history: for each stale dividend of a
+    ``PENCE_EXCHANGES`` pair, the scale EODHD's adjustment of the pair's last
+    ``HISTORY_VOTES`` earlier dividends implies (each read by ``_event_step``
+    on ``bars``, a scale counted only when its yield is within a factor 2 of the
+    step), the most common one, the latest on a tie. ``history``: the pair's
+    dividends of all dates. An event no earlier dividend shows the unit of is
+    left out."""
+    out: dict[tuple[str, str, pd.Timestamp], float] = {}
+    lse = stale[stale["exchange"].isin(PENCE_EXCHANGES)]
+    if lse.empty or history.empty:
+        return out
+    h = _keyed(history[["ticker", "exchange", "ex_date", "dividend"]], "ex_date")
+    h = h.groupby(["ticker", "exchange", "ex_date"], as_index=False)["dividend"].sum()
+    b = _keyed(bars.loc[(bars["close"] > 0) & (bars["adjusted_close"] > 0), ["ticker", "exchange", "date", "close", "adjusted_close"]], "date")
+    for (ticker, exchange), events in _keyed(lse, "ex_date").groupby(["ticker", "exchange"]):
+        mine = b[(b["ticker"] == ticker) & (b["exchange"] == exchange)].sort_values("date")
+        if mine.empty:
+            continue
+        dates = mine["date"].to_numpy()
+        closes = mine["close"].to_numpy(dtype=float)
+        log_ratio = np.log(mine["adjusted_close"].to_numpy(dtype=float) / closes)
+        votes: list[tuple[pd.Timestamp, float]] = []
+        for prior in h[(h["ticker"] == ticker) & (h["exchange"] == exchange)].itertuples(index=False):
+            on = int(np.searchsorted(dates, np.datetime64(prior.ex_date), side="left"))
+            step = _event_step(log_ratio, on) if on > 0 else None
+            if step is None:
+                continue
+            scale = _nearest_scale(prior.dividend, closes[on - 1], step, within=math.log(2))
+            if scale is not None:
+                votes.append((pd.Timestamp(prior.ex_date), scale))
+        for ex in events["ex_date"]:
+            earlier = [s for d, s in sorted(votes) if d < ex][-HISTORY_VOTES:]
+            if earlier:
+                counts = {s: earlier.count(s) for s in earlier}
+                top = max(counts.values())
+                out[(ticker, exchange, pd.Timestamp(ex))] = next(s for s in reversed(earlier) if counts[s] == top)
+    return out
 
 
 def dividend_scales(
@@ -448,32 +593,48 @@ def dividend_scales(
         on = theirs.index[theirs["date"] >= ex]
         if amount <= 0 or mine.empty or not len(on) or on[0] < EARLY_BARS + 1:
             continue
-        # Mean log ratio over STEP_BARS bars each side, so a ratio flipping
-        # between two values (a garbled re-fetch) does not decide it.
-        last_before = on[0] - EARLY_BARS - 1
-        lr = np.log(theirs["ratio"])
-        before = lr.loc[max(0, last_before - STEP_BARS + 1) : last_before].mean()
-        after = lr.loc[on[0] : on[0] + STEP_BARS - 1].mean()
-        step = math.exp(before - after)
-        if not 0 < step < math.exp(-GUARD_STEP):  # rounding, or EODHD did not adjust it
+        step = _event_step(np.log(theirs["ratio"].to_numpy(dtype=float)), int(on[0]))
+        if step is None:  # rounding, or EODHD did not adjust it
             continue
-        close = float(mine.sort_values("date")["close"].iloc[-1])
-        target = math.log(1 - step)
-        sane = [s for s in PENCE_SCALES if 0 < s * amount / close < 1]
-        if sane:
-            out[(ev.ticker, ev.exchange, ex)] = min(sane, key=lambda s: abs(math.log(s * amount / close) - target))
+        scale = _nearest_scale(amount, float(mine.sort_values("date")["close"].iloc[-1]), step)
+        if scale is not None:
+            out[(ev.ticker, ev.exchange, ex)] = scale
     return out
 
 
 def apply_factors(frame: pd.DataFrame, factors: pd.DataFrame) -> pd.DataFrame:
     """``frame`` (a lane's price rows) with each factor applied to its pair's
-    ``adjusted_close`` before the ex-date; other rows untouched."""
+    ``adjusted_close`` before the ex-date; other rows and columns untouched."""
     out = frame.copy()
-    for f in factors.dropna(subset=["factor"]).itertuples(index=False):
-        rows = out.index[(out["ticker"] == f.ticker) & (out["exchange"] == f.exchange)]
-        dates = pd.to_datetime(out.loc[rows, "date"])
-        before = rows[(dates < pd.Timestamp(f.ex_date)).to_numpy()]
-        out.loc[before, "adjusted_close"] = out.loc[before, "adjusted_close"] * f.factor
+    f = factors.dropna(subset=["factor"])
+    if f.empty or out.empty:
+        return out
+    f = _keyed(f[["ticker", "exchange", "ex_date", "factor"]], "ex_date")
+    f = f.groupby(["ticker", "exchange", "ex_date"], as_index=False)["factor"].prod()
+    f = f.sort_values(["ticker", "exchange", "ex_date"]).reset_index(drop=True)
+    # A bar is scaled by every event of its pair after it: the product of the
+    # factors of the first such event and all later ones.
+    f["log_factor"] = np.log(f["factor"].to_numpy(dtype=float))
+    later_first = f.iloc[::-1].groupby(["ticker", "exchange"], sort=False)["log_factor"].cumsum()
+    f["mult"] = np.exp(later_first)  # aligned on f's index
+    tickers = out["ticker"].astype(str)
+    rows = np.flatnonzero(tickers.isin(set(f["ticker"])).to_numpy())
+    sub = pd.DataFrame(
+        {
+            "ticker": tickers.iloc[rows].to_numpy(dtype=object),
+            "exchange": out["exchange"].astype(str).iloc[rows].to_numpy(dtype=object),
+            "date": pd.to_datetime(out["date"].iloc[rows]).astype("datetime64[ns]").to_numpy(),
+            "row": rows,
+        }
+    )
+    j = pd.merge_asof(
+        sub.sort_values("date"), f[["ticker", "exchange", "ex_date", "mult"]].sort_values("ex_date"),
+        left_on="date", right_on="ex_date", by=["ticker", "exchange"],
+        direction="forward", allow_exact_matches=False,
+    )
+    values = out["adjusted_close"].to_numpy(dtype=float, copy=True)
+    values[j["row"].to_numpy()] *= j["mult"].fillna(1.0).to_numpy()
+    out["adjusted_close"] = values
     return out
 
 
@@ -566,10 +727,11 @@ def _plan_keep(
     kept_from: Path | None,
     starts: dict[Pair, pd.Timestamp] | None,
     reset_after: bool,
+    restore: Sequence[Pair] | None = None,
 ) -> KeepPlan:
-    """Restore ``pairs`` from ``kept_from`` (a lane file), then the local factors
-    of their stale events with an ex-date in the last ``days`` days (and on or
-    after ``starts[pair]`` when given)."""
+    """Restore ``restore`` (default: all ``pairs``) from ``kept_from`` (a lane
+    file), then the local factors of ``pairs``' stale events with an ex-date in
+    the last ``days`` days (and on or after ``starts[pair]`` where given)."""
     prices = _output(lane, "prices")
     no_factors = local_factors(pd.DataFrame(), pd.DataFrame(), pd.DataFrame())
     if not pairs or prices is None or not prices.exists():
@@ -577,23 +739,83 @@ def _plan_keep(
     bars = pair_rows(con, prices, pairs)
     vendor = bars if reset_after else pd.DataFrame()  # a rejected re-fetch: EODHD's rows
     restored = summary = None
-    if kept_from is not None:
-        restored = pair_rows(con, kept_from, pairs)
-        bars, summary = restore_rows(bars, restored, pairs, reset_after=reset_after)
+    to_restore = list(pairs if restore is None else restore)
+    if kept_from is not None and to_restore:
+        restored = pair_rows(con, kept_from, to_restore)
+        bars, summary = restore_rows(bars, restored, to_restore, reset_after=reset_after)
     since = as_of - timedelta(days=days)
     events = load_events(con, lane, since, as_of)
     wanted = set(pairs)
+    starts = starts or {}
     keep = [
-        (t, x) in wanted and (starts is None or pd.Timestamp(e) >= starts[(t, x)])
+        (t, x) in wanted and ((t, x) not in starts or pd.Timestamp(e) >= starts[(t, x)])
         for t, x, e in zip(events["ticker"], events["exchange"], events["ex_date"])
     ]
     events = events[keep]
     judged = judge(events, bars)
     stale = judged[judged["stale"]] if not judged.empty else judged
-    dividends = load_dividend_amounts(con, lane, since, as_of)
-    scales = dividend_scales(stale, dividends, bars, vendor)
+    dividends = load_dividend_amounts(con, lane, since, as_of, pairs)
+    scales = _units(con, lane, stale, dividends, bars, vendor, as_of)
     factors = local_factors(stale, dividends, bars, scales)
     return KeepPlan(lane, restored, summary, factors, reset_after)
+
+
+def _units(
+    con: Any,
+    lane: str,
+    stale: pd.DataFrame,
+    dividends: pd.DataFrame,
+    bars: pd.DataFrame,
+    vendor: pd.DataFrame,
+    as_of: date,
+) -> dict[tuple[str, str, pd.Timestamp], float]:
+    """The scale of each stale London dividend: from the pair's earlier
+    dividends (``history_scales``), else from EODHD's step on it in ``vendor``
+    (rows of a rejected re-fetch), else NaN (unit unknown: not applied)."""
+    lse = stale[stale["exchange"].isin(PENCE_EXCHANGES)] if not stale.empty else stale
+    if lse.empty or dividends.empty:
+        return {}
+    pairs = list(dict.fromkeys(zip(lse["ticker"], lse["exchange"])))
+    history = load_dividend_amounts(con, lane, HISTORY_FROM, as_of, pairs)
+    scales = history_scales(lse, history, bars)
+    if not vendor.empty:
+        for key, scale in dividend_scales(lse, dividends, bars, vendor).items():
+            scales.setdefault(key, scale)
+    paid = {(t, x, pd.Timestamp(d)) for t, x, d, a in dividends.itertuples(index=False) if a > 0}
+    for t, x, ex in zip(lse["ticker"], lse["exchange"], lse["ex_date"]):
+        key = (t, x, pd.Timestamp(ex))
+        if key in paid and key not in scales:
+            scales[key] = float("nan")
+    return scales
+
+
+def plan_local(
+    con: Any,
+    lane: str,
+    pairs: Sequence[Pair],
+    pins: Sequence[Pin],
+    *,
+    as_of: date,
+    days: int,
+    restore_from: Path | None = None,
+) -> KeepPlan:
+    """What readjust writes to ``lane``: the stale events of the last ``days``
+    days of ``pairs`` and of the lane's pinned pairs (from the pin's
+    ``adjust_from``) applied to the stored history, the pinned pairs' history
+    first put back from ``restore_from`` (a lane file) when given."""
+    lane_pins = [p for p in pins if p.lane == lane]
+    pinned = [p.pair for p in lane_pins]
+    return _plan_keep(
+        con,
+        lane,
+        list(dict.fromkeys([*pairs, *pinned])),
+        as_of=as_of,
+        days=days,
+        kept_from=restore_from,
+        starts={p.pair: pd.Timestamp(p.adjust_from) for p in lane_pins},
+        reset_after=False,
+        restore=pinned,
+    )
 
 
 def plan_pinned(
@@ -605,20 +827,8 @@ def plan_pinned(
     days: int,
     restore_from: Path | None = None,
 ) -> KeepPlan:
-    """The restore (from the copy ``restore_from``, a lane file) and the local
-    factors for ``lane``'s pinned pairs: their stale events with an ex-date in
-    the last ``days`` days and on or after the pin's ``adjust_from``."""
-    pins = [p for p in pins if p.lane == lane]
-    return _plan_keep(
-        con,
-        lane,
-        [p.pair for p in pins],
-        as_of=as_of,
-        days=days,
-        kept_from=restore_from,
-        starts={p.pair: pd.Timestamp(p.adjust_from) for p in pins},
-        reset_after=False,
-    )
+    """``plan_local`` for ``lane``'s pinned pairs alone."""
+    return plan_local(con, lane, [], pins, as_of=as_of, days=days, restore_from=restore_from)
 
 
 def plan_rejected(

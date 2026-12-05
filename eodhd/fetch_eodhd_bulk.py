@@ -14,8 +14,8 @@ Scope / caveat:
   Fundamentals is refreshed separately by its own ``--update`` mode.
 - Bulk appends new bars with the provider's adjustment of that day; it does NOT
   re-scale historical ``adjusted_close`` when a split or dividend goes ex.
-  ``eodhd readjust`` (readjust.py) finds the pairs this leaves stale and
-  re-fetches their price history per ticker; the daily job runs it nightly.
+  ``eodhd readjust`` (readjust.py) finds the events this leaves out and applies
+  them to the stored history (no fetch); the daily job runs it nightly.
 - A pair whose gap to today exceeds ``--days`` is skipped (never hole-punched) and
   reported; run the normal per-ticker refresh for those. "Gap" counts business
   days, so a Friday or Saturday coverage meeting a Monday window is no hole.

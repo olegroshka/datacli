@@ -80,7 +80,7 @@ COMMAND_HELP: list[tuple[str, str]] = [
     ("qc", "Run raw-data quality checks (qc [lane] [dataset])"),
     (
         "readjust",
-        "Re-fetch the price history of pairs a recent split or dividend left stale ($)",
+        "Apply recent splits and dividends to the stored price history (no fetch)",
     ),
     (
         "fix-prices",
@@ -570,28 +570,8 @@ def cmd_refresh(argv: list[str]) -> int:
     )
 
 
-#: Tickers per re-fetch step, so a long catch-up stays under the Windows
-#: command-line limit.
-READJUST_CHUNK = 400
-
-
-def readjust_steps(specs_by_lane: dict[str, list[str]]) -> list[Step]:
-    """Per-ticker ``--full-refresh`` price steps for the stale pairs of each lane."""
-    steps: list[Step] = []
-    for lane, specs in specs_by_lane.items():
-        for start in range(0, len(specs), READJUST_CHUNK):
-            chunk = specs[start : start + READJUST_CHUNK]
-            steps += build_refresh_plan(
-                [lane],
-                kinds={"prices"},
-                with_universe=False,
-                passthrough=["--full-refresh", "--tickers", *chunk],
-            )
-    return with_status_step(steps)
-
-
 def cmd_readjust(argv: list[str]) -> int:
-    """Re-fetch the price history of pairs a recent split or dividend left stale."""
+    """Apply the splits and dividends a recent ex-date left out of adjusted_close."""
     import readjust  # type: ignore[import-not-found]
 
     parser = argparse.ArgumentParser(
@@ -599,11 +579,12 @@ def cmd_readjust(argv: list[str]) -> int:
         description="The fast refresh appends each day's bar but never re-scales the "
         "stored history when a split or dividend goes ex, so adjusted_close misses "
         "it. This finds the pairs whose bars around a recent ex-date show no "
-        "adjustment and re-fetches their price history per ticker (one EODHD unit "
-        "each). A re-fetched history that its ratio flipping, returns moved away "
-        "from its events or lost dates show to be garbled is rejected: the stored "
-        "history stays and the event is applied here. Prints the plan and does "
-        "nothing unless --run is given. See eodhd/readjust.py for the rules.",
+        "adjustment and applies the event to the stored history from EODHD's split "
+        "and dividend lists: earlier adjusted closes scaled by 1 - dividend / close "
+        "or 1 / split ratio. Closes and bars are not touched and nothing is fetched. "
+        "A London dividend whose unit (pounds or pence) the pair's earlier dividends "
+        "do not show is listed, not applied. Prints the plan and writes nothing "
+        "unless --run is given. See eodhd/readjust.py for the rules.",
     )
     eligible = readjust.eligible_lanes()
     parser.add_argument(
@@ -622,7 +603,7 @@ def cmd_readjust(argv: list[str]) -> int:
         "--limit",
         type=int,
         default=None,
-        help="Re-fetch at most N pairs per lane, oldest ex-date first.",
+        help="Adjust at most N pairs per lane, oldest ex-date first.",
     )
     parser.add_argument(
         "--restore-from",
@@ -637,10 +618,10 @@ def cmd_readjust(argv: list[str]) -> int:
         default=None,
         help="Judge the pairs whose history differs from a copy of the lane files "
         "(DIR/<lane>.parquet) as re-fetches, and put the copy's history back where "
-        "the re-fetch guard rejects them; no re-fetch. Direct use only, not scheduled.",
+        "the re-fetch guard rejects them. Direct use only, not scheduled.",
     )
     parser.add_argument(
-        "--run", action="store_true", help="Actually re-fetch (default: dry-run)."
+        "--run", action="store_true", help="Write the lane files (default: dry-run)."
     )
     args = parser.parse_args(argv)
     lanes = args.lanes or eligible
@@ -671,12 +652,13 @@ def cmd_readjust(argv: list[str]) -> int:
     as_of = date.today()
     if guard_dir is not None:
         return _guard_from_copy(con, readjust, lanes, pins, guard_dir, as_of=as_of, days=args.days, run=args.run)
-    specs_by_lane: dict[str, list[str]] = {}
-    pinned_plans: list = []
-    print(f"readjust: ex-dates {as_of - timedelta(days=args.days)} to {as_of}")
+    plans: list = []
+    print(f"readjust: ex-dates {as_of - timedelta(days=args.days)} to {as_of}, "
+          "applied to the stored history (nothing is fetched)")
     for lane in lanes:
-        judged = readjust.drop_pinned(
-            readjust.find_stale(con, lane, as_of=as_of, days=args.days), pins
+        lane_pins = [p for p in pins if p.lane == lane]
+        judged = readjust.drop_before_pins(
+            readjust.find_stale(con, lane, as_of=as_of, days=args.days), lane_pins
         )
         specs = readjust.stale_pairs(judged, args.limit)
         stale = judged[judged["stale"]]
@@ -684,60 +666,37 @@ def cmd_readjust(argv: list[str]) -> int:
             f"  {lane:<16} {len(judged):>6} ex-dates judged  {len(stale):>5} stale "
             f"({int((stale['rule'] == 'ratio_flat').sum())} dividend or small split, "
             f"{int((stale['rule'] == 'split_move').sum())} split)  "
-            f"-> {len(specs)} pair(s) to re-fetch"
+            f"-> {len(specs)} pair(s) to adjust"
         )
-        if specs:
-            sample = " ".join(specs[:12]) + (" ..." if len(specs) > 12 else "")
-            print(f"  {'':<16} {sample}")
-            specs_by_lane[lane] = specs
-        if any(p.lane == lane for p in pins):
-            copy = restore_dir / f"{lane}.parquet" if restore_dir else None
-            plan = readjust.plan_pinned(
-                con,
-                lane,
-                pins,
-                as_of=as_of,
-                days=args.days,
-                restore_from=copy if copy is not None and copy.exists() else None,
-            )
-            _print_pinned(plan, pins)
-            if not plan.empty:
-                pinned_plans.append(plan)
-    total = sum(len(s) for s in specs_by_lane.values())
-    if not total and not pinned_plans:
-        print("nothing to re-fetch or adjust")
+        copy = restore_dir / f"{lane}.parquet" if restore_dir else None
+        if not specs and not (lane_pins and copy is not None and copy.exists()):
+            continue
+        plan = readjust.plan_local(
+            con,
+            lane,
+            _pairs(specs),
+            pins,
+            as_of=as_of,
+            days=args.days,
+            restore_from=copy if copy is not None and copy.exists() else None,
+        )
+        _print_plan(plan, lane_pins)
+        if not plan.empty:
+            plans.append(plan)
+    if not plans:
+        print("nothing to adjust")
         return 0
-    if total:
-        print(f"{total} pair(s) to re-fetch, about {total} EODHD unit(s)")
     if not args.run:
-        print("dry-run only — re-run with --run to apply (re-fetching hits the paid EODHD API).")
+        print("dry-run only — re-run with --run to write the lane files (no EODHD calls).")
         return 0
-    for plan in pinned_plans:
+    for plan in plans:
         readjust.apply_kept(plan)
-        print(f"  {plan.lane}: pinned pairs written")
+        applied = plan.factors.dropna(subset=["factor"])
+        print(f"  {plan.lane}: {len(applied)} event(s) applied to "
+              f"{applied[['ticker', 'exchange']].drop_duplicates().shape[0]} pair(s)")
         if plan.restored is not None:
             _fix_prices_hint(plan.lane, plan.restored)
-    if not total:
-        return 0
-    steps = readjust_steps(specs_by_lane)
-    fetch, finish = steps[:-1], steps[-1:]
-    import tempfile
-
-    with tempfile.TemporaryDirectory(prefix="readjust_") as tmp:
-        kept: dict[str, Path] = {}
-        for lane, specs in specs_by_lane.items():
-            kept[lane] = Path(tmp) / f"{lane}.parquet"
-            readjust.snapshot_rows(con, readjust._output(lane, "prices"), _pairs(specs), kept[lane])
-        rc = _print_and_run_steps(fetch, run=True, keep_going=False)
-        print("re-fetch guard: each re-fetched history against the one stored before it")
-        stamp = time.strftime("%Y%m%dT%H%M%S")
-        for lane, specs in specs_by_lane.items():
-            _guard_lane(
-                con, readjust, lane, _pairs(specs), kept[lane],
-                as_of=as_of, days=args.days, run=True, stamp=stamp, hint=False,
-            )
-    finished = _print_and_run_steps(finish, run=True, keep_going=False)
-    return rc or finished
+    return 0
 
 
 def _pairs(specs: list[str]) -> list[tuple[str, str]]:
@@ -797,11 +756,11 @@ def _fix_prices_hint(lane: str, restored) -> None:  # type: ignore[no-untyped-de
         print(f"  then re-check their price fixes: eodhd fix-prices --tickers {tickers} --run")
 
 
-def _print_pinned(plan, pins) -> None:  # type: ignore[no-untyped-def]
-    """The restore and the local factors of one lane's pinned pairs."""
-    lane_pins = [p for p in pins if p.lane == plan.lane]
-    print(f"  {'':<16} pinned (adjusted here, never re-fetched): "
-          + " ".join(p.spec for p in lane_pins))
+def _print_plan(plan, lane_pins) -> None:  # type: ignore[no-untyped-def]
+    """The restore and the local factors of one lane."""
+    if lane_pins:
+        print(f"  {'':<16} pinned (history kept, from adjust_from on): "
+              + " ".join(p.spec for p in lane_pins))
     if plan.restore_summary is not None:
         for r in plan.restore_summary.itertuples(index=False):
             if r.rows_kept:
@@ -812,18 +771,32 @@ def _print_pinned(plan, pins) -> None:  # type: ignore[no-untyped-def]
     _print_factors(plan)
 
 
+#: Applied events listed per lane; the rest are counted (unapplied ones are all listed).
+SHOW_APPLIED = 25
+
+
 def _print_factors(plan) -> None:  # type: ignore[no-untyped-def]
     """The local factor of each stale event of ``plan``."""
+    shown = 0
+    applied = int(plan.factors["factor"].notna().sum())
     for f in plan.factors.itertuples(index=False):
+        ok = f.factor == f.factor  # not NaN
+        if ok:
+            shown += 1
+            if shown > SHOW_APPLIED:
+                continue
         what = []
-        if f.split_ratio == f.split_ratio:  # not NaN
+        if f.split_ratio == f.split_ratio:
             what.append(f"split {f.split_ratio:g}")
         if f.dividend == f.dividend:
-            unit = f" (x{f.scale:g}: pounds on pence)" if f.scale == 100 else (f" (x{f.scale:g})" if f.scale != 1 else "")
+            unit = (f" (x{f.scale:g}: pounds on pence)" if f.scale == 100
+                    else f" (x{f.scale:g})" if f.scale == f.scale and f.scale != 1 else "")
             what.append(f"dividend {f.dividend:g}{unit} on close {f.close_before:g}")
-        verdict = f"x{f.factor:.6f} before it" if f.factor == f.factor else "NOT applied (no sane factor)"
+        verdict = f"x{f.factor:.6f} before it" if ok else f"NOT applied ({f.note})"
         print(f"  {'':<16}   adjust {f.ticker}.{f.exchange} {_day(f.ex_date)}: "
               f"{', '.join(what)} -> {verdict}")
+    if applied > SHOW_APPLIED:
+        print(f"  {'':<16}   ... and {applied - SHOW_APPLIED} more applied")
 
 
 def _day(value) -> str:  # type: ignore[no-untyped-def]

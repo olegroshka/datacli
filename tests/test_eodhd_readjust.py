@@ -177,22 +177,6 @@ def test_eligible_lanes_have_prices_and_events() -> None:
     assert "intraday" not in lanes and "news" not in lanes
 
 
-def test_readjust_steps_refetch_full_price_history_in_chunks(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # Independent of this machine's data root: every lane looks bootstrapped.
-    monkeypatch.setattr(reg.LaneConfig, "bootstrap_missing", lambda self: False)
-    monkeypatch.setattr(cli, "READJUST_CHUNK", 2)
-    steps = cli.readjust_steps({"us_common": ["A.US", "B.US", "C.US"], "uk_eu": ["X.LSE"]})
-    fetches = [s for s in steps if s.kind == "prices"]
-    assert [s.lane for s in fetches] == ["us_common", "us_common", "uk_eu"]
-    for step in fetches:
-        assert "--full-refresh" in step.args
-        assert step.args[step.args.index("--tickers") + 1 :] in (["A.US", "B.US"], ["C.US"], ["X.LSE"])
-    assert steps[-1].kind == "write"  # the status files are rewritten last
-    assert not any(s.kind == "universe" for s in steps)
-
-
 def test_scheduler_admits_readjust_with_an_exclusive_eodhd_root(tmp_path: Path) -> None:
     from scheduler.commands import (
         CommandValidationError,
@@ -242,12 +226,14 @@ def test_a_malformed_pin_is_refused(tmp_path: Path, entry: str, message: str) ->
         readjust.load_pins(path)
 
 
-def test_pinned_pairs_are_never_re_fetched() -> None:
-    pin = readjust.Pin("HR", "US", "us_common", dt.date(2026, 9, 1), "kept")
+def test_a_pinned_pairs_events_before_adjust_from_are_dropped() -> None:
+    pin = readjust.Pin("HR", "US", "us_common", dt.date(2026, 11, 16), "kept")
     judged = pd.DataFrame(
-        {"ticker": ["HR", "MSFT"], "exchange": "US", "ex_date": pd.to_datetime([EX, EX]), "stale": True}
+        {"ticker": ["HR", "HR", "MSFT"], "exchange": "US",
+         "ex_date": pd.to_datetime(["2026-11-13", "2026-11-16", "2026-11-13"]), "stale": True}
     )
-    assert readjust.stale_pairs(readjust.drop_pinned(judged, [pin])) == ["MSFT.US"]
+    out = readjust.drop_before_pins(judged, [pin])
+    assert list(zip(out["ticker"], out["ex_date"].dt.day)) == [("HR", 16), ("MSFT", 13)]
 
 
 def test_a_dividend_listed_twice_counts_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -478,41 +464,89 @@ def test_check_refetch_and_changed_pairs_read_the_files_in_chunks(
     assert set(pd.read_parquet(saved)["ticker"]) == {"BB"}
 
 
-def test_readjust_run_puts_back_a_history_its_refetch_garbled(
+def test_readjust_run_applies_the_events_here_and_fetches_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     today = dt.date.today()
     dates = pd.bdate_range(end=pd.Timestamp(today) - pd.Timedelta(days=1), periods=40)
     ex = dates[-6]
     close = _walk()
-    stored = pd.concat([_long(t, close, [1.0] * 40, dates) for t in ("ZGOOD", "ZSAW")])
+    stored = pd.concat([_long(t, close, [1.0] * 40, dates) for t in ("ZDIV", "ZBIG", "ZSPL")])
+    stored.loc[(stored["ticker"] == "ZSPL") & (pd.to_datetime(stored["date"]) >= ex), ["close", "adjusted_close"]] *= 10
     stored.to_parquet(tmp_path / "prices.parquet")
     pd.DataFrame(
-        {"ticker": ["ZGOOD", "ZSAW"], "exchange": "US", "ex_date": ex.strftime("%Y-%m-%d"),
-         "dividend": [0.5, 0.5], "unadjusted_dividend": [0.5, 0.5]}
+        {"ticker": ["ZDIV", "ZBIG"], "exchange": "US", "ex_date": ex.strftime("%Y-%m-%d"),
+         "dividend": [0.5, 25.0], "unadjusted_dividend": [0.5, 25.0]}  # ZBIG: half the price, no fall
     ).to_parquet(tmp_path / "dividends.parquet")
+    pd.DataFrame(
+        {"ticker": ["ZSPL"], "exchange": ["US"], "ex_date": [ex.strftime("%Y-%m-%d")], "split_ratio": [0.1]}
+    ).to_parquet(tmp_path / "splits.parquet")
     monkeypatch.setattr(readjust, "_output", lambda lane, kind: tmp_path / f"{kind}.parquet")
-    monkeypatch.setattr(readjust, "REJECTED_DIR", tmp_path / "rejected")
-    calls = []
 
-    def fake_run(steps, *, run, keep_going):  # type: ignore[no-untyped-def]
-        calls.append(len(steps))
-        if len(calls) == 1:  # the re-fetch: one good history, one sawtooth
-            good = _long("ZGOOD", close, [0.99] * 34 + [1.0] * 6, dates)
-            saw = _long("ZSAW", close, [0.97, 0.99] * 17 + [1.0] * 6, dates)
-            pd.concat([good, saw]).to_parquet(tmp_path / "prices.parquet")
-        return 0
+    def no_steps(*args, **kwargs):  # type: ignore[no-untyped-def]
+        raise AssertionError("readjust must not run refresh steps")
 
-    monkeypatch.setattr(cli, "_print_and_run_steps", fake_run)
-    monkeypatch.setattr(cli, "readjust_steps", lambda specs: ["fetch", "status"])
+    monkeypatch.setattr(cli, "_print_and_run_steps", no_steps)
+    assert cli.cmd_readjust(["us_common", "--days", "15"]) == 0  # dry run: nothing written
+    assert pd.read_parquet(tmp_path / "prices.parquet")["adjusted_close"].tolist() == stored["adjusted_close"].tolist()
     assert cli.cmd_readjust(["us_common", "--days", "15", "--run"]) == 0
-    assert calls == [1, 1]  # the fetch steps, then the status step after the guard
     out = pd.read_parquet(tmp_path / "prices.parquet")
-    good, saw = out[out["ticker"] == "ZGOOD"], out[out["ticker"] == "ZSAW"]
-    assert good["adjusted_close"].iloc[0] == pytest.approx(close[0] * 0.99)  # EODHD's kept
-    assert readjust.ratio_flips(saw).sum() == 0  # the stored one put back ...
-    assert saw["adjusted_close"].iloc[0] == pytest.approx(close[0] * (1 - 0.5 / close[33]))  # ... and adjusted here
-    assert len(list((tmp_path / "rejected").glob("*_us_common.parquet"))) == 1
+    assert out["close"].tolist() == stored["close"].tolist()  # closes never change
+    div, big, spl = (out[out["ticker"] == t].reset_index(drop=True) for t in ("ZDIV", "ZBIG", "ZSPL"))
+    assert div["adjusted_close"].iloc[0] == pytest.approx(close[0] * (1 - 0.5 / close[33]))
+    assert div["adjusted_close"].iloc[34] == pytest.approx(close[34])
+    assert big["adjusted_close"].tolist() == pytest.approx(close)  # not applied: the price did not fall
+    assert spl["adjusted_close"].iloc[0] == pytest.approx(close[0] * 10)  # the 1:10 reverse split
+    assert cli.cmd_readjust(["us_common", "--days", "15", "--run"]) == 0  # again: only ZBIG stays stale
+    assert pd.read_parquet(tmp_path / "prices.parquet")["adjusted_close"].tolist() == pytest.approx(out["adjusted_close"].tolist())
+
+
+def test_a_big_dividend_is_applied_only_where_the_traded_close_fell() -> None:
+    days = pd.bdate_range("2026-10-19", periods=7)
+    def frame(ticker: str, closes: list[float], volumes: list[float]) -> pd.DataFrame:
+        return pd.DataFrame({"ticker": ticker, "exchange": "US", "date": days, "close": closes,
+                             "adjusted_close": closes, "volume": volumes})
+    ex = days[4]  # Friday 23 Oct
+    bars = pd.concat([
+        # ELME: the ex-date bar repeats the last close without volume; the next one shows the payout.
+        frame("ELME", [1.76, 1.76, 1.76, 1.77, 1.77, 0.0419, 0.0458], [1e6] * 4 + [0.0, 3e7, 8e6]),
+        frame("DRAL", [11.4, 12.1, 13.0, 12.16, 11.76, 12.14, 11.34], [1e5] * 7),
+    ])
+    stale = pd.DataFrame({"ticker": ["ELME", "DRAL"], "exchange": "US", "ex_date": ex, "split_ratio": float("nan")})
+    dividends = pd.DataFrame({"ticker": ["ELME", "DRAL"], "exchange": "US", "ex_date": ex, "dividend": [1.74, 6.31845]})
+    f = readjust.local_factors(stale, dividends, bars).set_index("ticker")
+    assert f.loc["ELME", "factor"] == pytest.approx(1 - 1.74 / 1.77)
+    assert pd.isna(f.loc["DRAL", "factor"]) and "did not fall" in f.loc["DRAL", "note"]
+
+
+def test_a_london_dividends_unit_comes_from_the_pairs_earlier_dividends() -> None:
+    dates = pd.bdate_range("2025-01-01", periods=200)
+    close = [389.0] * 200
+    def frame(ticker: str, steps_at: list[int], yield_: float) -> pd.DataFrame:
+        ratio = [1.0] * 200
+        for k in steps_at:  # EODHD's adjustment of an earlier dividend: every bar before it scaled
+            ratio = [r * (1 - yield_) if i < k else r for i, r in enumerate(ratio)]
+        f = _long(ticker, close, ratio, dates)
+        f["exchange"] = "LSE"
+        return f
+    # CLDN: 0.2384 listed, a 6.1% step (pounds on 389p); PENCE: 0.6 listed, a 0.15% step (pence).
+    bars = pd.concat([frame("CLDN", [40, 100], 0.0613), frame("PENCE", [40, 100], 0.6 / 389), frame("NEWL", [], 0.0)])
+    history = pd.DataFrame({
+        "ticker": ["CLDN", "CLDN", "PENCE", "PENCE"], "exchange": "LSE",
+        "ex_date": [dates[40], dates[100]] * 2, "dividend": [0.2384, 0.2384, 0.6, 0.6],
+    })
+    ex = dates[160]
+    stale = pd.DataFrame({"ticker": ["CLDN", "PENCE", "NEWL"], "exchange": "LSE", "ex_date": ex, "split_ratio": float("nan")})
+    scales = readjust.history_scales(stale, history, bars)
+    assert scales == {("CLDN", "LSE", ex): 100.0, ("PENCE", "LSE", ex): 1.0}  # NEWL: no earlier dividend
+
+
+def test_apply_factors_multiplies_a_pairs_later_events_onto_each_bar() -> None:
+    frame = _bars("HR", [10.0] * 6, [10.0] * 6)
+    frame["date"] = frame["date"].dt.strftime("%Y-%m-%d")
+    factors = pd.DataFrame({"ticker": ["HR", "HR"], "exchange": "US", "ex_date": [DAYS[2], DAYS[4]], "factor": [0.9, 0.5]})
+    out = readjust.apply_factors(frame.reset_index(drop=True), factors)
+    assert out["adjusted_close"].tolist() == pytest.approx([4.5, 4.5, 5.0, 5.0, 10.0, 10.0])
 
 
 def test_a_london_dividend_is_read_as_pounds_or_pence_by_eodhds_own_step() -> None:

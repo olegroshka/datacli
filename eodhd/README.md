@@ -131,7 +131,7 @@ pre-fetch numbers. The news lane is day-keyed, so the ticker verbs skip it; use 
 - `report_eodhd_raw_quality.py`: the QC engine behind `qc` (price-bearing lanes; keeps its own per-lane audit map).
 - `explore_eodhd.py`: DuckDB views + the explore verbs; `schema.py`: the versioned canonical schema.
 - `fetch_eodhd_bulk.py`: the fast path — bulk end-of-day refresh (one call per exchange) for prices/dividends/splits; used by `refresh --fast`.
-- `readjust.py`: `readjust` — finds the pairs whose stored `adjusted_close` misses a recent split or dividend; the CLI re-fetches their price history (§7b).
+- `readjust.py`: `readjust` — finds the pairs whose stored `adjusted_close` misses a recent split or dividend and applies it to the stored history, no fetch (§7b).
 - `price_fixes.py`: `fix-prices` — checks the US daily bars against Alpaca's SIP daily bars and keeps the corrections in `<data-root>/_fixes/` (§7a); `daily_store.py`: the read-only US daily adapter other sources use.
 - `fetch_eodhd_news.py`: the news day-crawler (backfill + top-up).
 - `fundamentals_refresh_common.py`: shared incremental-refresh helpers for the fundamentals fetchers (target selection, state sidecar, earnings-calendar lookup).
@@ -232,8 +232,8 @@ Caveats / when to still use the per-ticker path:
   (except the news top-up). Use §2.
 - **Adjustments:** bulk appends bars with the provider's adjustment of that day; it
   never re-scales the stored `adjusted_close` history when a split *or a dividend*
-  goes ex. `readjust` (§7b) re-fetches the history of the pairs this leaves stale;
-  the daily job runs it every night. For the US lanes `fix-prices` (§7a) also
+  goes ex. `readjust` (§7b) applies the events this leaves out to the stored
+  history; the daily job runs it every night. For the US lanes `fix-prices` (§7a) also
   corrects a missing split adjustment in the overlay.
 - **Large gaps:** a pair more than `--days` behind is reported and skipped (never
   hole-punched); use the normal `refresh --run` to backfill it.
@@ -313,16 +313,47 @@ The fast refresh (§7) appends each day's bar with that day's adjustment
 stored history. So from the day the daily job became bulk-only (2026-10-03) every
 split and dividend stayed out of `adjusted_close` until a pair was fetched again:
 MSFT's 2026-11-19 dividend, HYG's monthly ones, RIME's 1:10 reverse split
-(adjusted series jumping 10.6x). `readjust` finds those pairs and re-fetches their
-price history per ticker (`--full-refresh`, one EODHD unit each), so EODHD's own
-adjustment replaces the stale one:
+(adjusted series jumping 10.6x). `readjust` finds those pairs and applies each
+missing event to the history already stored, from EODHD's own split and dividend
+lists: every earlier `adjusted_close` scaled by `1 - dividend / last close before
+the ex-date` or `1 / split_ratio`, on the ex-date the lists give. Closes, volumes
+and bars are not touched, nothing is fetched, and it costs no EODHD units:
 
 ```powershell
-uv run python eodhd/cli.py readjust                    # dry run: stale pairs, ex-dates of the last 10 days
+uv run python eodhd/cli.py readjust                    # dry run: the events it would apply, ex-dates of the last 10 days
 uv run python eodhd/cli.py readjust --run              # the daily step (after the first push)
 uv run python eodhd/cli.py readjust --days 70 --run    # a catch-up over a longer window
 uv run python eodhd/cli.py readjust us_etf --limit 50  # one lane, at most 50 pairs
 ```
+
+Until 2026-12-05 it re-fetched each stale pair's whole price history
+(`--full-refresh`) to get EODHD's own adjustment. That replaced histories that
+were right with EODHD's current ones, often garbled (below), so it was turned
+off; a re-fetch is now only ever a manual `refresh --full-refresh --tickers`.
+
+Two events are listed and not applied: a London dividend whose unit EODHD does
+not make clear, and a large event the price does not show.
+
+- EODHD lists some London dividends in pounds on prices quoted in pence (CLDN
+  0.2384 "GBP" on a 389p close), and neither its dividend currency nor its
+  ticker list's currency is reliable. A London dividend is read in the unit
+  EODHD's own adjustment of the pair's last four earlier dividends implies: the
+  ratio's step across each, averaged over six bars on each side, against the
+  amount in pounds and in pence. On 31,314 London dividends of 2016 to 2026 the
+  unit read so agreed with EODHD's adjustment of the dividend itself on all but
+  72. A dividend no earlier one shows the unit of is not applied.
+- A dividend or small split taking more than 10% off the price is applied only if
+  the first traded close from the ex-date fell by at least half as much: DRAL's
+  listed 6.32 on a 12.16 close (2026-09-24) did not fall and is not applied;
+  ELME's 1.74 on 1.77 (10-23) was its liquidation, the close fell to 0.04, and is.
+  A large split must already show in the move to count as stale (below).
+
+On 2026-12-05 the first local run applied six events (LARK's 5% stock dividend,
+HAL.XETRA's and JMUB's dividends, the 1:15, 1:10 and 1:20 reverse splits of
+IREG, MPG and USGG); only those pairs' adjusted closes before their ex-dates
+changed. 27 older events EODHD never adjusted in its own histories (TGL, GGRP,
+SPWR splits; Helsinki and LSE `0xxx` dividends; ELME's liquidation) wait for a
+`--days 72 --run` once checked against the referees; DRAL's is listed.
 
 A pair is stale on an ex-date when its bars do not show the event: for a dividend,
 or a split within a factor of 1.5 (a stock dividend), the `adjusted_close / close`
@@ -331,10 +362,9 @@ before it (EODHD often steps a dividend 1 to 4 bars before the ex-date its
 dividend list gives: HYG's 2026-12-01 dividend steps on 11-27); for a larger split
 the adjusted move is nearer the split's jump than no jump. Only the move can judge
 a large split, because a re-fetched EODHD history is split-adjusted in `close` too.
-A pair whose vendor history is itself wrong (TGL never adjusted; some Helsinki
-and LSE `0xxx` dividends never adjusted) stays stale and is retried each night
-while the ex-date is in the window. `us_extended` has no dividend history, so
-only its splits are checked.
+An event applied here steps the ratio, so the pair is not stale the next night; one
+listed and not applied stays stale while its ex-date is in the window.
+`us_extended` has no dividend history, so only its splits are checked.
 
 Catch-up of 2026-12-03 (ex-dates from 2026-09-24): 3,907 pairs re-fetched in 25
 minutes; 36 stay stale on EODHD's side. The re-fetch switched off the price
@@ -387,10 +417,11 @@ stored history for 123, mostly ETFs and European listings (IDAR.LSE, FLRT,
 PLBC). Most of those re-fetches carry an `adjusted_close / close` ratio that
 flips between two values from one bar to the next (FLRT 0.66213 on traded days,
 0.68654 on days without volume; FCHL's between 1 and 200), a fake move each
-time; a correct adjustment steps at an event and stays. So since 2026-12-05
-`readjust --run` copies each pair's rows before re-fetching it and judges the
-re-fetched history against them on the dates both have (`judge_refetch`): it is
-rejected when its ratio flips on 3 or more bars than the stored one's, or 20 or
+time; a correct adjustment steps at an event and stays. On 2026-12-05 `readjust
+--run` first got a guard that copied each pair's rows before re-fetching it and
+judged the re-fetched history against them on the dates both have
+(`judge_refetch`), then stopped re-fetching altogether; `--guard-from DIR` still
+judges the lane files against a copy that way. A re-fetch is rejected when its ratio flips on 3 or more bars than the stored one's, or 20 or
 more daily adjusted returns moved by over 1% outside 8 days before to 4 days
 after the pair's events, or 5 or more stored dates are gone. A rejected pair
 keeps its stored history with its events in the window applied here, as a
@@ -402,11 +433,8 @@ EODHD's too, as it was at the pair's first download plus the bulk's daily bars,
 and not always right (HUN's closes before 2014 were ten times too high until the
 catch-up; TNK's 2019 reverse split was inverted, a +690% day).
 
-A London dividend applied here is read in pounds or pence, whichever is nearer
-the step EODHD's re-fetched rows put on it, averaged over six bars each side
-(CLDN 0.2384 "GBP" on a 389p close: x100); without such a step of at least 0.1%
-it is read as listed. Neither EODHD's dividend currency nor its ticker list's is
-reliable for this.
+With `--guard-from`, a London dividend whose unit the pair's earlier dividends
+do not show is read in the unit nearer the step EODHD's rows put on it.
 
 Repair of 2026-12-05: `readjust --days 72 --guard-from` the pre-catch-up copy
 judged the 4,058 pairs that differed from it as re-fetches and put back 340
@@ -428,11 +456,8 @@ uv run python eodhd/cli.py readjust --days 72 --guard-from ..\btest\data\archive
 
 **Pinned pairs.** `eodhd/readjust_pins.toml` lists the pairs whose stored history
 is kept (HR, ADEA, CMRE since 2026-12-03, FCHL since 2026-12-05, each with the
-evidence). `readjust`
-never re-fetches them; their splits and dividends going ex on or after the pin's
-`adjust_from` are applied by readjust itself, every earlier `adjusted_close`
-scaled by `1 - dividend / last close before the ex-date` or `1 / split_ratio`,
-on the ex-date EODHD's lists give. `readjust --restore-from DIR --run` puts the
+evidence). Only their splits and dividends going ex on or after the pin's
+`adjust_from` are applied. `readjust --restore-from DIR --run` puts the
 pinned pairs' history back from a copy of the lane files (`DIR/<lane>.parquet`)
 first; the scheduler does not admit it. A manual `refresh --full-refresh` of a
 pinned pair brings EODHD's history back. After a restore in a US lane run
@@ -451,7 +476,8 @@ a month step 1 to 4 bars early, in clusters (108 US ETFs in March, 74 in
 November, 446 of those going ex on 12-01), while the closes drop on the listed
 ex-date: the adjusted series then gains the dividend on the early bar and loses
 it again on the ex-date (IGLT +2.24% on 11-16, -2.46% on 11-19). Re-fetching
-does not move them (March's are still early), so `readjust` leaves them alone.
+does not move them (March's are still early), so `readjust` leaves them alone;
+the dividends it applies itself step on the listed ex-date.
 
 ## 8. Fundamentals refresh
 

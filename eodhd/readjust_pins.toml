@@ -1,12 +1,11 @@
-# Pairs `eodhd readjust` adjusts here instead of re-fetching (eodhd/readjust.py).
+# Pairs whose stored history `eodhd readjust` keeps (eodhd/readjust.py).
 #
 # A full re-fetch replaces a pair's whole history with EODHD's current one. For
 # the pairs below that history was checked against Yahoo and found wrong, while
-# the history stored before was right, so the stored history is kept: the
-# splits and dividends going ex on or after `adjust_from` are applied to it by
-# readjust itself, each earlier adjusted_close scaled by 1 - dividend / the last
-# close before the ex-date (a dividend) or 1 / split_ratio (a split), on the
-# ex-date EODHD's own lists give. Events before `adjust_from` are as stored.
+# the history stored before was right. readjust applies every pair's events to
+# its stored history and fetches nothing (since 2026-12-05); for a pinned pair
+# only those going ex on or after `adjust_from`, the earlier ones being in the
+# kept history already, and `--restore-from` puts the kept history back.
 #
 # A manual `refresh --full-refresh` of a pinned pair brings EODHD's history back;
 # `readjust --restore-from <dir> --run` puts the kept one back from a copy of

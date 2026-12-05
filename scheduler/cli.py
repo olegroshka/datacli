@@ -252,7 +252,7 @@ SCHEDULE_COMMAND_HELP: dict[tuple[str, str], tuple[str, str]] = {
     ),
     ("eodhd", "readjust"): (
         "eodhd readjust [LANE ...] [--days N] [--limit N] --run",
-        "re-fetch the price history of pairs whose adjusted_close misses a recent split or dividend; one paid EODHD unit per pair",
+        "apply the splits and dividends a recent ex-date left out of adjusted_close to the stored history; fetches nothing",
     ),
     ("eodhd", "status"): (
         "eodhd status [LANE] [OPTIONS]",
