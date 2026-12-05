@@ -1,10 +1,10 @@
-"""Corrections to the US daily prices from a second source: Alpaca's SIP daily bars.
+"""Corrections to the US daily prices from referees: Alpaca's SIP bars and Yahoo's.
 
 EODHD stays the source of the US daily lanes (``us_common``, ``us_etf``,
 ``us_extended``) and its files are never rewritten here. ``eodhd fix-prices``
-compares a ticker's EODHD history with Alpaca's consolidated-tape daily bars
-(as traded and split-and-dividend adjusted, from 2016) and writes the bars it
-can show are wrong to an overlay beside the lanes::
+compares a ticker's EODHD history with its referees' daily bars (as traded and
+split-and-dividend adjusted, from 2016) and writes the bars they can show are
+wrong to an overlay beside the lanes::
 
     <eodhd root>/_fixes/us_daily_prices.parquet   one row per corrected (lane, ticker, date)
     <eodhd root>/_fixes/us_daily_checks.parquet   one row per checked (lane, ticker)
@@ -16,6 +16,20 @@ and applies only while the EODHD row still holds them, so a vendor
 re-delivery switches it off (the next run re-checks that ticker) instead of
 stacking two corrections. Deleting ``_fixes`` returns every reader to plain
 EODHD.
+
+The referees are Alpaca's consolidated-tape (SIP) bars and Yahoo's daily bars
+(``yahoo_ref``), each used when available (Alpaca with its keys, Yahoo with
+yfinance installed). A referee whose series is another security than EODHD's
+(rule 1 against it alone) is left out for that ticker. With two left, the rules
+run against their consensus (``referee_consensus``): a day both have counts
+only where they agree, as-traded closes and the adjusted move since the
+previous day they share both within ``referee_tolerance`` (5%, log), and takes
+Alpaca's bar; a day where they disagree counts as a day no referee has, so
+nothing on it is fixed and no adjusted return is compared across it; a day only one has counts on that one's word (Yahoo's
+adjusted prices scaled to Alpaca's level at the nearest day they agree). A fix
+row's ``source`` names the referees behind its day. With one left, the rules run
+against it alone. The status and column names below say Alpaca for the
+referee (``no_alpaca_bars``, ``alpaca_first``) as they did before Yahoo.
 
 Rules, per (lane, ticker), over the days both sources have:
 
@@ -75,6 +89,7 @@ FIXES_DIR = "_fixes"
 FIXES_FILE = "us_daily_prices.parquet"
 CHECKS_FILE = "us_daily_checks.parquet"
 SOURCE = "alpaca_sip"
+ALPACA, YAHOO = SOURCE, "yahoo"
 PRICE_COLUMNS: tuple[str, ...] = (
     "open",
     "high",
@@ -133,6 +148,8 @@ CHECK_COLUMNS: tuple[str, ...] = (
     "rejected",
     "max_adjustment",
     "checked_at",
+    "referees",
+    "disagreed",
 )
 NEW_YORK = "America/New_York"
 
@@ -208,6 +225,9 @@ class Rules:
     # or as a share of the vendor's), nor any move beyond 1.5x
     movement_slack: float = 0.25
     movement_slack_share: float = 0.02
+    # two referees agree on a day when their as-traded closes, and their adjusted
+    # moves since the previous day both have, are this close (log)
+    referee_tolerance: float = 0.05
 
 
 RULES = Rules()
@@ -352,6 +372,7 @@ def check_ticker(
     rules: Rules = RULES,
     splits: Sequence[tuple[pd.Timestamp, float]] = (),
     checked_at: str = "",
+    breaks: Sequence[pd.Timestamp] = (),
 ) -> TickerCheck:
     """Compare one (lane, ticker) EODHD history with Alpaca's bars; return its fixes.
 
@@ -359,7 +380,8 @@ def check_ticker(
     adjustment fix moves every earlier adjusted close, before 2016 too).
     ``raw`` and ``adj`` are :func:`bars_frame` frames of Alpaca's as-traded and
     ``all``-adjusted bars. ``splits`` are EODHD's ``(ex_date, ratio)`` of the
-    ticker, used to tell a split from another listing.
+    ticker, used to tell a split from another listing. No adjusted return is
+    compared across a day in ``breaks`` (a day the referees disagree on).
     """
     e = _eod_frame(eod)
     summary: dict[str, Any] = {
@@ -498,6 +520,10 @@ def check_ticker(
             traded = np.cumsum(volume[k] > 0)
             gap_days = (k_dates[j] - k_dates[i]) / np.timedelta64(1, "D")
             near = (gap_days <= rules.max_gap_days) & (traded[j - 1] - traded[i] == 0)
+            if len(breaks):
+                cut = np.sort(pd.DatetimeIndex(breaks).to_numpy(dtype="datetime64[ns]"))
+                spans = np.searchsorted(cut, k_dates[j], side="right") - np.searchsorted(cut, k_dates[i], side="right")
+                near &= spans == 0
             forced = (bad_k[i] | bad_k[j]) & near
             differs = near & (np.abs(ret_e - ret_a) > rules.return_tolerance)
             smaller = np.abs(ret_a) < np.abs(ret_e)
@@ -586,6 +612,136 @@ def check_ticker(
     rows["source"] = SOURCE
     rows["checked_at"] = checked_at
     return TickerCheck(rows.loc[:, list(FIX_COLUMNS)].reset_index(drop=True), summary)
+
+
+def _traded(raw: pd.DataFrame, adj: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """The days with volume both frames have, indexed by date."""
+    r = raw[raw["volume"].fillna(0) > 0].drop_duplicates("date").set_index("date")
+    a = adj[adj["volume"].fillna(0) > 0].drop_duplicates("date").set_index("date")
+    days = r.index.intersection(a.index).sort_values()
+    return r.loc[days], a.loc[days]
+
+
+def referee_consensus(
+    referees: Mapping[str, tuple[pd.DataFrame, pd.DataFrame]], rules: Rules = RULES
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.Series, list[pd.Timestamp]]:
+    """One referee from several, day by day (pure).
+
+    ``referees``: name -> (as traded, adjusted) :func:`bars_frame` frames, the
+    first the primary. A day two of them trade is kept only if every pair of
+    them agrees on it: as-traded closes within ``rules.referee_tolerance``
+    (log), and adjusted moves since the previous day the pair shares within it
+    too. A kept day takes the first referee's bar that has it; a day only a
+    later referee has gets its adjusted prices scaled to the primary's level at
+    the nearest agreeing day both have (none: the day is left out).
+
+    Returns the as-traded and adjusted frames, the referees behind each day
+    (``"alpaca_sip+yahoo"``) by date, and the days left out because referees
+    disagreed (no return is to be compared across them).
+    """
+    names = list(referees)
+    traded = {n: _traded(*referees[n]) for n in names}
+    disagreed: set[pd.Timestamp] = set()
+    tol = rules.referee_tolerance
+    for i, a in enumerate(names):
+        for b in names[i + 1 :]:
+            (ra, aa), (rb, ab) = traded[a], traded[b]
+            days = ra.index.intersection(rb.index).sort_values()
+            if not len(days):
+                continue
+            off = np.abs(_log_ratio(ra.loc[days, "close"].to_numpy(float), rb.loc[days, "close"].to_numpy(float)))
+            move_a = np.diff(np.log(aa.loc[days, "close"].to_numpy(float)), prepend=np.nan)
+            move_b = np.diff(np.log(ab.loc[days, "close"].to_numpy(float)), prepend=np.nan)
+            moves_off = np.abs(move_a - move_b)
+            bad = ~(off <= tol) | (moves_off > tol)  # a NaN close counts as disagreeing
+            disagreed.update(days[bad])
+    primary = names[0]
+    p_adj = traded[primary][1]["close"]
+    rows_raw, rows_adj, sources = [], [], {}
+    every = sorted(set().union(*(traded[n][0].index for n in names)))
+    level: dict[str, pd.Series] = {}
+    for n in names[1:]:
+        days = p_adj.index.intersection(traded[n][1].index)
+        days = days[~days.isin(list(disagreed))]
+        ratio = (p_adj.loc[days] / traded[n][1].loc[days, "close"]).sort_index()
+        level[n] = ratio
+    for day in every:
+        if day in disagreed:
+            continue
+        holders = [n for n in names if day in traded[n][0].index]
+        first = holders[0]
+        r = traded[first][0].loc[day]
+        a = traded[first][1].loc[day].copy()
+        if first != primary:
+            ratio = level[first]
+            if ratio.empty:
+                continue
+            before = ratio[ratio.index <= day]
+            scale = float(before.iloc[-1]) if len(before) else float(ratio.iloc[0])
+            for c in ("open", "high", "low", "close"):
+                a[c] = a[c] * scale
+        rows_raw.append(r.rename(day))
+        rows_adj.append(a.rename(day))
+        sources[day] = "+".join(holders)
+
+    def _frame(rows: list[pd.Series]) -> pd.DataFrame:
+        if not rows:
+            return pd.DataFrame(columns=["date", "open", "high", "low", "close", "volume"]).astype({"date": "datetime64[ns]"})
+        f = pd.DataFrame(rows)
+        f.index.name = "date"
+        f = f.reset_index()[["date", "open", "high", "low", "close", "volume"]]
+        f["date"] = pd.to_datetime(f["date"]).astype("datetime64[ns]")
+        return f
+
+    return _frame(rows_raw), _frame(rows_adj), pd.Series(sources, dtype=object), sorted(disagreed)
+
+
+def check_referees(
+    eod: pd.DataFrame,
+    referees: Mapping[str, tuple[pd.DataFrame, pd.DataFrame]],
+    *,
+    lane: str,
+    ticker: str,
+    rules: Rules = RULES,
+    splits: Sequence[tuple[pd.Timestamp, float]] = (),
+    checked_at: str = "",
+) -> TickerCheck:
+    """:func:`check_ticker` against the referees that show EODHD's security.
+
+    Each referee is first checked alone; one whose status is not ``checked``
+    (another security, too little overlap, no bars) is left out. None left: the
+    first referee's result, without fixes. One left: its result. Two or more:
+    the result against their :func:`referee_consensus`. The summary names the
+    referees used and the days left out for disagreeing; each fix row's
+    ``source`` the referees behind its day.
+    """
+    empty = bars_frame([])
+    if not referees:
+        referees = {ALPACA: (empty, empty)}
+    alone = {
+        n: check_ticker(eod, raw, adj, lane=lane, ticker=ticker, rules=rules, splits=splits, checked_at=checked_at)
+        for n, (raw, adj) in referees.items()
+    }
+    usable = [n for n, r in alone.items() if r.summary["status"] == CHECKED]
+    if not usable:
+        first = next(iter(alone.values()))
+        first.summary.update(referees="", disagreed=0)
+        return TickerCheck(empty_fixes(), first.summary)
+    if len(usable) == 1:
+        result = alone[usable[0]]
+        result.fixes["source"] = usable[0]
+        result.summary.update(referees=usable[0], disagreed=0)
+        return result
+    raw, adj, sources, disagreed = referee_consensus({n: referees[n] for n in usable}, rules)
+    result = check_ticker(
+        eod, raw, adj, lane=lane, ticker=ticker, rules=rules, splits=splits,
+        checked_at=checked_at, breaks=disagreed,
+    )
+    if not result.fixes.empty:
+        days = pd.to_datetime(result.fixes["date"])
+        result.fixes["source"] = [sources.get(d, "+".join(usable)) for d in days]
+    result.summary.update(referees="+".join(usable), disagreed=len(disagreed))
+    return result
 
 
 # --------------------------------------------------------------------------- #
@@ -793,7 +949,7 @@ def write_results(root: Path, checks: pd.DataFrame, fixes: pd.DataFrame) -> None
         checks[c] = _dates(checks[c])
     _atomic.to_parquet(fixes.loc[:, list(FIX_COLUMNS)], fixes_path(root), index=False)
     _atomic.to_parquet(
-        checks.loc[:, list(CHECK_COLUMNS)], checks_path(root), index=False
+        checks.reindex(columns=list(CHECK_COLUMNS)), checks_path(root), index=False
     )
 
 
@@ -815,6 +971,7 @@ class Report:
     checks: list[dict[str, Any]] = field(default_factory=list)
     fixes: list[pd.DataFrame] = field(default_factory=list)
     requests: int = 0
+    yahoo_requests: int = 0
     stopped: str | None = None
     failed: dict[str, str] = field(default_factory=dict)
 
@@ -827,7 +984,7 @@ class Report:
     def checks_frame(self) -> pd.DataFrame:
         if not self.checks:
             return pd.DataFrame(columns=list(CHECK_COLUMNS))
-        return pd.DataFrame(self.checks).loc[:, list(CHECK_COLUMNS)]
+        return pd.DataFrame(self.checks).reindex(columns=list(CHECK_COLUMNS))
 
 
 def _unchecked(
@@ -896,8 +1053,12 @@ def run(
     fetch: Callable[
         [Sequence[str], dt.date, dt.date, dt.date | None, str],
         dict[str, list[dict[str, Any]]],
-    ],
+    ]
+    | None,
     symbol_of: Callable[[str], str],
+    yahoo: Callable[[Sequence[str], dt.date, dt.date], dict[str, tuple[pd.DataFrame, pd.DataFrame]]]
+    | None = None,
+    yahoo_symbol_of: Callable[[str], str] = lambda t: t,
     rules: Rules = RULES,
     today: dt.date,
     retired_after_days: int = 10,
@@ -908,12 +1069,14 @@ def run(
     checked_at: str = "",
     fatal: tuple[type[BaseException], ...] = (),
 ) -> Report:
-    """Check ``pairs``: load their EODHD rows, ask Alpaca, apply :func:`check_ticker`.
+    """Check ``pairs``: load their EODHD rows, ask the referees, apply :func:`check_referees`.
 
     ``fetch(symbols, start, end, asof, adjustment)`` returns Alpaca bar records
-    by symbol; ``quiet()`` names an active quiet window (the run stops before
-    the next request and keeps what it has checked). A failed request leaves
-    its tickers unchecked (``Report.failed``) unless its error is ``fatal``.
+    by symbol (None: no Alpaca); ``yahoo(symbols, start, end)`` Yahoo's (as
+    traded, adjusted) frames by symbol (None: no Yahoo). ``quiet()`` names an
+    active quiet window (the run stops before the next Alpaca request and keeps
+    what it has checked). A failed request leaves its tickers unchecked
+    (``Report.failed``) unless its error is ``fatal``.
     """
     import duckdb
 
@@ -939,7 +1102,7 @@ def run(
             last_traded = pd.Timestamp(traded.max()).date() if len(traded) else last
             if last < rules.history_start:
                 continue
-            if not VALID_SYMBOL.fullmatch(symbol_of(t)):
+            if yahoo is None and not VALID_SYMBOL.fullmatch(symbol_of(t)):
                 for lane in by_ticker[t]:
                     report.checks.append(
                         _unchecked(lane, t, symbol_of(t), UNSUPPORTED, checked_at)
@@ -955,46 +1118,66 @@ def run(
         try:
             for unit in units:
                 symbols = {t: symbol_of(t) for t in unit.tickers}
-                bars: dict[str, dict[str, list[dict[str, Any]]]] = {}
-                for adjustment in ("raw", "all"):
-                    wanted = (
-                        list(symbols.values())
-                        if adjustment == "raw"
-                        else [s for s in symbols.values() if bars["raw"].get(s)]
-                    )
-                    if not wanted:
-                        bars[adjustment] = {}
-                        continue
-                    window = quiet()
-                    if window:
-                        raise _Stopped(window)
-                    try:
-                        bars[adjustment] = fetch(
-                            wanted, rules.history_start, unit.end, unit.asof, adjustment
+                bars: dict[str, dict[str, list[dict[str, Any]]]] = {"raw": {}, "all": {}}
+                failed = False
+                if fetch is not None:
+                    valid = [s for s in symbols.values() if VALID_SYMBOL.fullmatch(s)]
+                    for adjustment in ("raw", "all"):
+                        wanted = (
+                            valid
+                            if adjustment == "raw"
+                            else [s for s in valid if bars["raw"].get(s)]
                         )
+                        if not wanted:
+                            continue
+                        window = quiet()
+                        if window:
+                            raise _Stopped(window)
+                        try:
+                            bars[adjustment] = fetch(
+                                wanted, rules.history_start, unit.end, unit.asof, adjustment
+                            )
+                        except fatal:
+                            raise
+                        except Exception as exc:  # one request's failure is not the run's
+                            failed = True
+                            for t in unit.tickers:
+                                report.failed[t] = f"{type(exc).__name__}: {exc}"[:200]
+                            break
+                        finally:
+                            report.requests += 1
+                ysymbols = {t: yahoo_symbol_of(t) for t in unit.tickers}
+                ybars: dict[str, tuple[pd.DataFrame, pd.DataFrame]] = {}
+                if yahoo is not None and not failed:
+                    try:
+                        ybars = yahoo(list(ysymbols.values()), rules.history_start, unit.end)
                     except fatal:
                         raise
-                    except Exception as exc:  # one request's failure is not the run's
-                        bars = {}
+                    except Exception as exc:
+                        failed = True
                         for t in unit.tickers:
-                            report.failed[t] = f"{type(exc).__name__}: {exc}"[:200]
-                        break
+                            report.failed[t] = f"yahoo: {type(exc).__name__}: {exc}"[:200]
                     finally:
-                        report.requests += 1
-                if not bars or "all" not in bars:
+                        report.yahoo_requests += 1
+                if failed:
                     continue
                 for t in unit.tickers:
-                    raw = bars_frame(bars["raw"].get(symbols[t], []))
-                    adj = bars_frame(bars["all"].get(symbols[t], []))
+                    referees: dict[str, tuple[pd.DataFrame, pd.DataFrame]] = {}
+                    if fetch is not None and VALID_SYMBOL.fullmatch(symbols[t]):
+                        referees[ALPACA] = (
+                            bars_frame(bars["raw"].get(symbols[t], [])),
+                            bars_frame(bars["all"].get(symbols[t], [])),
+                        )
+                    if yahoo is not None and ysymbols[t] in ybars:
+                        referees[YAHOO] = ybars[ysymbols[t]]
                     for lane in by_ticker[t]:
                         frame = eod.get((lane, t))
                         if frame is None:
                             continue
                         try:
-                            result = check_ticker(
+                            result = check_referees(
                                 frame,
-                                raw,
-                                adj,
+                                referees,
                                 lane=lane,
                                 ticker=t,
                                 rules=rules,
@@ -1018,7 +1201,7 @@ def run(
         fixed = sum(len(f) for f in report.fixes)
         progress(
             f"{min(start + chunk, len(names)):,}/{len(names):,} tickers  "
-            f"{report.requests:,} requests  {fixed:,} fix rows"
+            f"{report.requests:,} Alpaca + {report.yahoo_requests:,} Yahoo requests  {fixed:,} fix rows"
         )
     return report
 
@@ -1067,6 +1250,12 @@ def summarize(checks: pd.DataFrame, fixes: pd.DataFrame) -> list[str]:
         lines.append(
             f"disputed days (EODHD kept): {int(checks['disputed'].fillna(0).sum()):,}"
         )
+        if "referees" in checks.columns and checks["referees"].notna().any():
+            used = checks["referees"].fillna("").replace("", "none").value_counts()
+            lines.append(
+                "referees used: " + ", ".join(f"{k} {v:,}" for k, v in used.items())
+                + f"; days left out where they disagreed: {int(pd.to_numeric(checks['disagreed'], errors='coerce').fillna(0).sum()):,}"
+            )
         if "rejected" in checks.columns:
             lines.append(
                 "fixes rejected by the do-no-harm check: "
@@ -1113,9 +1302,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="eodhd fix-prices",
         description=(
-            "Check the US daily prices against Alpaca's SIP daily bars and keep the bars "
-            "it shows are wrong in an overlay (<eodhd root>/_fixes). EODHD's files are "
-            "never changed. Dry run unless --run."
+            "Check the US daily prices against referees (Alpaca's SIP daily bars and "
+            "Yahoo's; where both have a day, only what they agree on counts) and keep "
+            "the bars they show are wrong in an overlay (<eodhd root>/_fixes). EODHD's "
+            "files are never changed. Dry run unless --run."
         ),
     )
     scope = parser.add_mutually_exclusive_group()
@@ -1139,6 +1329,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--out", help="dry run: write the proposed checks and fixes here"
     )
+    parser.add_argument(
+        "--referees",
+        default="auto",
+        help="alpaca, yahoo or alpaca,yahoo; auto (default): Alpaca when its keys "
+        "are set, Yahoo when yfinance is installed",
+    )
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     import duckdb
@@ -1154,6 +1350,29 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     if args.days is not None and args.days <= 0:
         parser.error("--days must be positive")
+    import yahoo_ref  # type: ignore[import-not-found]
+    from alpaca import auth as alpaca_auth
+
+    have = {ALPACA: alpaca_auth.available(), YAHOO: yahoo_ref.available()}
+    if args.referees == "auto":
+        use = [n for n in (ALPACA, YAHOO) if have[n]]
+    else:
+        named = {"alpaca": ALPACA, "yahoo": YAHOO}
+        asked = [x.strip().lower() for x in args.referees.split(",") if x.strip()]
+        unknown = [x for x in asked if x not in named]
+        if unknown or not asked:
+            parser.error(f"--referees: alpaca and/or yahoo, not {args.referees!r}")
+        use = [named[x] for x in ("alpaca", "yahoo") if x in asked]
+        missing = [n for n in use if not have[n]]
+        if missing:
+            parser.error(
+                "--referees: unavailable "
+                + ", ".join(missing)
+                + " (Alpaca needs APCA_API_KEY_ID / APCA_API_SECRET_KEY, Yahoo yfinance)"
+            )
+    if not use:
+        print("error: no referee: set the Alpaca keys or install yfinance", file=sys.stderr)
+        return 2
 
     settings = alpaca_config.load_settings()
     rules = Rules(history_start=settings.history_start)
@@ -1176,8 +1395,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         keep = set(sorted({t for _l, t in pairs})[: args.limit])
         pairs = [p for p in pairs if p[1] in keep]
     tickers = len({t for _l, t in pairs})
+    names = {ALPACA: f"Alpaca {settings.data_url} (sip)", YAHOO: "Yahoo"}
     print(
-        f"{'RUN' if args.run else 'DRY RUN'}: {len(pairs):,} pairs, {tickers:,} tickers -> Alpaca {settings.data_url} (sip)"
+        f"{'RUN' if args.run else 'DRY RUN'}: {len(pairs):,} pairs, {tickers:,} tickers -> "
+        + " + ".join(names[n] for n in use)
     )
     if not pairs:
         print("nothing to check")
@@ -1185,7 +1406,10 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     from alpaca.errors import AuthError
 
-    fetch, quiet, client = _alpaca_fetcher(settings)
+    fetch = client = None
+    quiet: Callable[[], str | None] = lambda: None
+    if ALPACA in use:
+        fetch, quiet, client = _alpaca_fetcher(settings)
     stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     started = time.monotonic()
     report = run(
@@ -1193,6 +1417,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         pairs,
         fetch=fetch,
         symbol_of=lambda t: alpaca_symbol(t, settings.symbol_map),
+        yahoo=yahoo_ref.fetch if YAHOO in use else None,
+        yahoo_symbol_of=yahoo_ref.yahoo_symbol,
         rules=rules,
         today=today,
         retired_after_days=settings.retired_after_days,
@@ -1200,11 +1426,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         quiet=quiet,
         progress=lambda m: print("  " + m, flush=True),
         checked_at=stamp,
-        fatal=(AuthError,),
+        fatal=(AuthError,) if fetch is not None else (),
     )
     checks, fixes = report.checks_frame(), report.fixes_frame()
     print(
-        f"{client.requests_sent:,} Alpaca requests in {time.monotonic() - started:,.0f}s"
+        f"{client.requests_sent if client is not None else 0:,} Alpaca and "
+        f"{report.yahoo_requests:,} Yahoo requests in {time.monotonic() - started:,.0f}s"
     )
     if report.stopped:
         print(f"stopped early: {report.stopped}; {len(checks):,} pairs checked")

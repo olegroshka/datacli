@@ -14,6 +14,7 @@ dependencies = [
   "openpyxl>=3.1.5",
   "scikit-learn>=1.5",
   "xgboost>=2.1",
+  "yfinance>=0.2.66",  # fix-prices' second referee (eodhd/yahoo_ref.py)
 ]
 
 [project.optional-dependencies]

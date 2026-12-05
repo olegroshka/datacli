@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -1174,7 +1175,13 @@ class CommandRegistry:
             }:
                 from alpaca import auth as alpaca_auth
 
-                if not alpaca_auth.available(validation.environment):
+                # fix-prices also runs on Yahoo alone (eodhd/yahoo_ref.py), so
+                # it needs the Alpaca keys only without yfinance.
+                yahoo_referee = (
+                    command.verb == "fix-prices"
+                    and importlib.util.find_spec("yfinance") is not None
+                )
+                if not alpaca_auth.available(validation.environment) and not yahoo_referee:
                     findings.append(
                         Finding(
                             "alpaca_key_missing",

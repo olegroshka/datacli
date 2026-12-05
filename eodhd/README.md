@@ -243,12 +243,13 @@ Caveats / when to still use the per-ticker path:
 - **Targeted reruns:** `--fast` cannot be combined with `--tickers/--to/--limit/--full-refresh/--no-universe`
   (the bulk path has no per-ticker window); drop `--fast` for those.
 
-## 7a. US daily price corrections (Alpaca cross-check)
+## 7a. US daily price corrections (Alpaca and Yahoo cross-check)
 
 EODHD stays the source of `us_common`, `us_etf` and `us_extended`, and its files
-are never rewritten. `fix-prices` compares each ticker's EODHD history with
-Alpaca's consolidated-tape (SIP) daily bars, as traded and split-and-dividend
-adjusted, from 2016, and keeps the bars it can show are wrong in an overlay:
+are never rewritten. `fix-prices` compares each ticker's EODHD history with its
+referees' daily bars, as traded and split-and-dividend adjusted, from 2016:
+Alpaca's consolidated-tape (SIP) bars and, since 2026-12-05, Yahoo's. It keeps
+the bars they can show are wrong in an overlay:
 
 ```
 <data-root>/_fixes/us_daily_prices.parquet   one row per corrected (lane, ticker, date): drop or replace
@@ -261,7 +262,26 @@ uv run python eodhd/cli.py fix-prices --days 10 --run   # the daily step (after 
 uv run python eodhd/cli.py fix-prices --all --run       # every US pair with bars from 2016 (a sweep, ~1 h)
 uv run python eodhd/cli.py fix-prices --tickers QRVO,WTIB --out <dir>   # dry run, proposals written to <dir>
 uv run python eodhd/cli.py fix-prices --status          # offline summary, stale fixes
+uv run python eodhd/cli.py fix-prices --tickers CMRE --referees yahoo   # one referee only
 ```
+
+**Referees.** By default each is used when available: Alpaca with its keys,
+Yahoo with `yfinance` installed (`eodhd/yahoo_ref.py`); without the Alpaca keys
+the checks run on Yahoo alone. A referee whose series is another security than
+EODHD's is left out for that ticker. With both, the rules below run against
+their consensus: a day both have counts only where they agree (as-traded closes,
+and the adjusted move since the previous day they share, within 5%) and takes
+Alpaca's bar; a day where they disagree counts as a day no referee has, so
+nothing on it is fixed and no adjusted return is compared across it; a day only
+one has counts on that one's word. A Yahoo request that fails leaves its tickers
+unchecked, not checked on Alpaca alone. Each fix row's `source` names the
+referees behind its day (`alpaca_sip+yahoo`, `alpaca_sip`, `yahoo`), and the
+checks record the referees used and the days they disagreed on. Yahoo's closes
+are split-adjusted: the as-traded prices are its closes times its own later
+split ratios, for the splits its prices already show; one it lists before
+rescaling its history (SPWR's 1:35 of 2026-11-18) is applied to its adjusted
+prices here. Yahoo does not adjust for spin-offs where Alpaca does, so a
+spin-off correction (CMRE 2025-05-07) is a disagreement and is not made.
 
 What it corrects, per (lane, ticker), over the days both sources have (the
 thresholds are in `price_fixes.Rules`):

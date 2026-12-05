@@ -683,3 +683,124 @@ def test_scheduler_admits_fix_prices_with_an_exclusive_eodhd_root(
 def test_log_tolerances_are_what_the_docstring_says() -> None:
     assert pf.RULES.listing_jump == pytest.approx(math.log(2))
     assert pf.RULES.close_tolerance == 0.05 and pf.RULES.return_tolerance == 0.25
+
+
+# --------------------------------------------------------------------------- #
+# Yahoo as a second referee
+# --------------------------------------------------------------------------- #
+import yahoo_ref  # type: ignore[import-not-found]  # noqa: E402
+
+
+def _yahoo_history(dates, close, adj_close, splits=None) -> pd.DataFrame:
+    close = np.asarray(close, float)
+    return pd.DataFrame(
+        {
+            "Open": close, "High": close, "Low": close, "Close": close,
+            "Adj Close": np.asarray(adj_close, float), "Volume": 1000.0,
+            "Dividends": 0.0, "Stock Splits": 0.0 if splits is None else np.asarray(splits, float),
+        },
+        index=pd.DatetimeIndex(dates),
+    )
+
+
+def test_yahoo_frames_restore_as_traded_prices_from_its_splits() -> None:
+    d = pd.bdate_range("2020-08-26", periods=6)
+    # AAPL's 4:1 split on 2020-08-31, applied by Yahoo: closes before it divided by 4.
+    split_adjusted = [126.52, 125.01, 124.81, 129.04, 134.18, 131.40]
+    hist = _yahoo_history(d, split_adjusted, [c * 0.98 for c in split_adjusted], [0, 0, 0, 4.0, 0, 0])
+    raw, adj = yahoo_ref.frames(hist)
+    assert raw["close"].round(2).tolist() == [506.08, 500.04, 499.24, 129.04, 134.18, 131.40]
+    assert raw["volume"].tolist()[:3] == [250.0] * 3
+    assert adj["close"].tolist() == pytest.approx([c * 0.98 for c in split_adjusted])
+
+
+def test_a_split_yahoo_lists_but_has_not_applied_is_applied_to_its_adjusted_prices() -> None:
+    d = pd.bdate_range("2026-11-13", periods=6)
+    # SPWR's 1:35 reverse split of 2026-11-18, listed while the closes before it are as traded.
+    as_traded = [0.120, 0.118, 0.121, 4.19, 4.10, 4.05]
+    hist = _yahoo_history(d, as_traded, as_traded, [0, 0, 0, 1 / 35, 0, 0])
+    raw, adj = yahoo_ref.frames(hist)
+    assert raw["close"].tolist() == pytest.approx(as_traded)
+    assert adj["close"].tolist()[:3] == pytest.approx([c * 35 for c in as_traded[:3]])
+    assert adj["close"].tolist()[3:] == pytest.approx(as_traded[3:])
+
+
+def test_the_consensus_keeps_the_days_the_referees_agree_on() -> None:
+    d = DAYS[:10]
+    px = _wave(10)
+    alp = (_bars(d, px), _bars(d, px * 0.9))
+    off = px.copy()
+    off[4] *= 1.3  # Yahoo's close and move disagree on day 4 (and its move on day 5)
+    yah = (_bars(d, off), _bars(d, off * 0.95))
+    more = pd.bdate_range(d[-1] + pd.Timedelta(days=1), periods=2)
+    yah = (pd.concat([yah[0], _bars(more, [10.0, 10.1])]), pd.concat([yah[1], _bars(more, [9.5, 9.595])]))
+    raw, adj, sources, disagreed = pf.referee_consensus({pf.ALPACA: alp, pf.YAHOO: yah})
+    assert disagreed == [d[4], d[5]]
+    assert len(raw) == 10  # 8 agreed + 2 Yahoo-only
+    assert raw.set_index("date").loc[d[0], "close"] == pytest.approx(px[0])  # Alpaca's bar
+    assert sources[d[0]] == "alpaca_sip+yahoo" and sources[more[0]] == "yahoo"
+    # Yahoo-only days are put on Alpaca's adjusted level (0.9 against Yahoo's 0.95).
+    assert adj.set_index("date").loc[more[0], "close"] == pytest.approx(9.5 * 0.9 / 0.95)
+
+
+def _missing_split_case():
+    d = DAYS
+    px = np.r_[np.full(30, 40.0), np.full(30, 10.0)] * (1 + 0.002 * np.sin(np.arange(60)))
+    split_adj = np.r_[px[:30] / 4, px[30:]]
+    eod = _eod(d, px)  # EODHD: raw closes, adjusted == close, the 4:1 split missing
+    return d, px, split_adj, eod
+
+
+def test_a_fix_needs_both_referees_where_both_have_the_day() -> None:
+    d, px, split_adj, eod = _missing_split_case()
+    both = {pf.ALPACA: (_bars(d, px), _bars(d, split_adj)), pf.YAHOO: (_bars(d, px), _bars(d, split_adj))}
+    agreed = pf.check_referees(eod, both, lane="us_common", ticker="T")
+    assert agreed.summary["adjustments"] == 30 and set(agreed.fixes["source"]) == {"alpaca_sip+yahoo"}
+    # Yahoo shows no split adjustment: the referees disagree on the split day, nothing is fixed.
+    split = {pf.ALPACA: both[pf.ALPACA], pf.YAHOO: (_bars(d, px), _bars(d, px))}
+    disputed = pf.check_referees(eod, split, lane="us_common", ticker="T")
+    assert disputed.fixes.empty and disputed.summary["disagreed"] >= 1
+    # Alpaca alone (Yahoo has another security) still fixes it.
+    other = {pf.ALPACA: both[pf.ALPACA], pf.YAHOO: (_bars(d, px * 3), _bars(d, px * 3))}
+    alone = pf.check_referees(eod, other, lane="us_common", ticker="T")
+    assert alone.summary["referees"] == "alpaca_sip" and alone.summary["adjustments"] == 30
+
+
+def test_no_return_is_compared_across_a_disputed_day_the_vendor_lacks() -> None:
+    d, px, split_adj, eod = _missing_split_case()
+    eod = eod.drop(index=30).reset_index(drop=True)  # EODHD has no bar on the split day
+    result = pf.check_ticker(eod, _bars(d, px), _bars(d, split_adj), lane="us_common", ticker="T")
+    assert result.summary["adjustments"] == 30  # across the gap, unless the day is a break
+    broken = pf.check_ticker(
+        eod, _bars(d, px), _bars(d, split_adj), lane="us_common", ticker="T", breaks=[d[30]]
+    )
+    assert broken.summary["adjustments"] == 0
+
+
+def test_run_with_yahoo_alone_and_a_failed_yahoo_request(tmp_path: Path) -> None:
+    good, old = _store_for_run(tmp_path)
+    pairs = [("us_common", "GOOD"), ("us_extended", "OLD")]
+
+    def yahoo(symbols, start, end):
+        out = {}
+        if "OLD" in symbols:
+            b = _bars(old["date"].iloc[:58], old["close"].iloc[:58])
+            out["OLD"] = (b, b)
+        if "GOOD" in symbols:
+            b = _bars(good["date"], good["close"])
+            out["GOOD"] = (b, b)
+        return out
+
+    report = pf.run(tmp_path, pairs, fetch=None, symbol_of=lambda t: t, yahoo=yahoo, today=dt.date(2026, 11, 23))
+    assert {c["ticker"]: c["referees"] for c in report.checks} == {"GOOD": "yahoo", "OLD": "yahoo"}
+    fixes = report.fixes_frame()
+    assert set(fixes["ticker"]) == {"OLD"} and set(fixes["source"]) == {"yahoo"}
+
+    def down(symbols, start, end):
+        raise yahoo_ref.YahooUnavailable("rate limited")
+
+    def alpaca(symbols, start, end, asof, adjustment):
+        return {"GOOD": _records(good)}
+
+    report = pf.run(tmp_path, pairs, fetch=alpaca, symbol_of=lambda t: t, yahoo=down, today=dt.date(2026, 11, 23))
+    assert not report.checks and set(report.failed) == {"GOOD", "OLD"}  # not checked on Alpaca alone
