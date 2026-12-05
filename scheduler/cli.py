@@ -248,7 +248,7 @@ SCHEDULE_COMMAND_HELP: dict[tuple[str, str], tuple[str, str]] = {
     ),
     ("eodhd", "fix-prices"): (
         "eodhd fix-prices [--all | --days N | --tickers LIST] [--limit N] --run",
-        "check US daily bars against referees (Alpaca's SIP bars with APCA_API_KEY_ID / APCA_API_SECRET_KEY, Yahoo's with yfinance; where both have a day only what they agree on counts) and rewrite the corrections overlay; skips the Alpaca quiet window",
+        "check US daily bars against a referee (Alpaca's SIP bars with APCA_API_KEY_ID / APCA_API_SECRET_KEY, else Yahoo's with yfinance) and rewrite the corrections overlay; skips the Alpaca quiet window",
     ),
     ("eodhd", "readjust"): (
         "eodhd readjust [LANE ...] [--days N] [--limit N] --run",

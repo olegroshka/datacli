@@ -804,3 +804,15 @@ def test_run_with_yahoo_alone_and_a_failed_yahoo_request(tmp_path: Path) -> None
 
     report = pf.run(tmp_path, pairs, fetch=alpaca, symbol_of=lambda t: t, yahoo=down, today=dt.date(2026, 11, 23))
     assert not report.checks and set(report.failed) == {"GOOD", "OLD"}  # not checked on Alpaca alone
+
+
+def test_auto_picks_alpaca_else_yahoo_and_both_only_when_asked() -> None:
+    both = {pf.ALPACA: True, pf.YAHOO: True}
+    assert pf.choose_referees("auto", both) == [pf.ALPACA]
+    assert pf.choose_referees("auto", {pf.ALPACA: False, pf.YAHOO: True}) == [pf.YAHOO]
+    assert pf.choose_referees("auto", {pf.ALPACA: False, pf.YAHOO: False}) == []
+    assert pf.choose_referees("yahoo, alpaca", both) == [pf.ALPACA, pf.YAHOO]
+    with pytest.raises(ValueError, match="unavailable alpaca_sip"):
+        pf.choose_referees("alpaca,yahoo", {pf.ALPACA: False, pf.YAHOO: True})
+    with pytest.raises(ValueError, match="not 'bogus'"):
+        pf.choose_referees("bogus", both)

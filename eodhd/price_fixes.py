@@ -18,16 +18,18 @@ stacking two corrections. Deleting ``_fixes`` returns every reader to plain
 EODHD.
 
 The referees are Alpaca's consolidated-tape (SIP) bars and Yahoo's daily bars
-(``yahoo_ref``), each used when available (Alpaca with its keys, Yahoo with
-yfinance installed). A referee whose series is another security than EODHD's
-(rule 1 against it alone) is left out for that ticker. With two left, the rules
-run against their consensus (``referee_consensus``): a day both have counts
-only where they agree, as-traded closes and the adjusted move since the
-previous day they share both within ``referee_tolerance`` (5%, log), and takes
-Alpaca's bar; a day where they disagree counts as a day no referee has, so
-nothing on it is fixed and no adjusted return is compared across it; a day only one has counts on that one's word (Yahoo's
-adjusted prices scaled to Alpaca's level at the nearest day they agree). A fix
-row's ``source`` names the referees behind its day. With one left, the rules run
+(``yahoo_ref``). ``main`` uses Alpaca, or Yahoo without the Alpaca keys; both
+only when asked (``--referees alpaca,yahoo``) until the pair is audited (see
+the README, section 7a: on 2026-12-05 it made a wrong fix on days only Yahoo
+had). A referee whose series is another security than EODHD's (rule 1 against
+it alone) is left out for that ticker. With two left, the rules run against
+their consensus (``referee_consensus``): a day both have counts only where they
+agree, as-traded closes and the adjusted move since the previous day they share
+both within ``referee_tolerance`` (5%, log), and takes Alpaca's bar; a day where
+they disagree counts as a day no referee has, so nothing on it is fixed and no
+adjusted return is compared across it; a day only one has counts on that one's
+word (Yahoo's adjusted prices scaled to Alpaca's level at the nearest day they
+agree). A fix row's ``source`` names the referees behind its day. With one left, the rules run
 against it alone. The status and column names below say Alpaca for the
 referee (``no_alpaca_bars``, ``alpaca_first``) as they did before Yahoo.
 
@@ -1298,14 +1300,39 @@ def status_lines(root: Path) -> list[str]:
     return lines
 
 
+def choose_referees(asked: str, have: Mapping[str, bool]) -> list[str]:
+    """The referees to use, from ``--referees`` and which are available (pure).
+
+    ``auto``: Alpaca, or Yahoo without it. Both together are not the default
+    yet: on 2026-12-05 the pair made a wrong fix on days only Yahoo had (DRCT's
+    OTC prints rescaled its adjusted history) and dropped fixes Alpaca alone
+    makes, unaudited. A named referee that is unavailable is an error.
+    """
+    if asked == "auto":
+        return [ALPACA] if have.get(ALPACA) else [YAHOO] if have.get(YAHOO) else []
+    named = {"alpaca": ALPACA, "yahoo": YAHOO}
+    wanted = [x.strip().lower() for x in asked.split(",") if x.strip()]
+    if not wanted or any(x not in named for x in wanted):
+        raise ValueError(f"alpaca and/or yahoo, not {asked!r}")
+    use = [named[x] for x in ("alpaca", "yahoo") if x in wanted]
+    missing = [n for n in use if not have.get(n)]
+    if missing:
+        raise ValueError(
+            "unavailable " + ", ".join(missing)
+            + " (Alpaca needs APCA_API_KEY_ID / APCA_API_SECRET_KEY, Yahoo yfinance)"
+        )
+    return use
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="eodhd fix-prices",
         description=(
-            "Check the US daily prices against referees (Alpaca's SIP daily bars and "
-            "Yahoo's; where both have a day, only what they agree on counts) and keep "
-            "the bars they show are wrong in an overlay (<eodhd root>/_fixes). EODHD's "
-            "files are never changed. Dry run unless --run."
+            "Check the US daily prices against a referee (Alpaca's SIP daily bars, or "
+            "Yahoo's without the Alpaca keys; --referees alpaca,yahoo uses both, where "
+            "only what they agree on counts) and keep the bars it shows are wrong in an "
+            "overlay (<eodhd root>/_fixes). EODHD's files are never changed. Dry run "
+            "unless --run."
         ),
     )
     scope = parser.add_mutually_exclusive_group()
@@ -1333,7 +1360,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--referees",
         default="auto",
         help="alpaca, yahoo or alpaca,yahoo; auto (default): Alpaca when its keys "
-        "are set, Yahoo when yfinance is installed",
+        "are set, else Yahoo (both together only when asked, until audited)",
     )
     args = parser.parse_args(list(argv) if argv is not None else None)
 
@@ -1354,22 +1381,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     from alpaca import auth as alpaca_auth
 
     have = {ALPACA: alpaca_auth.available(), YAHOO: yahoo_ref.available()}
-    if args.referees == "auto":
-        use = [n for n in (ALPACA, YAHOO) if have[n]]
-    else:
-        named = {"alpaca": ALPACA, "yahoo": YAHOO}
-        asked = [x.strip().lower() for x in args.referees.split(",") if x.strip()]
-        unknown = [x for x in asked if x not in named]
-        if unknown or not asked:
-            parser.error(f"--referees: alpaca and/or yahoo, not {args.referees!r}")
-        use = [named[x] for x in ("alpaca", "yahoo") if x in asked]
-        missing = [n for n in use if not have[n]]
-        if missing:
-            parser.error(
-                "--referees: unavailable "
-                + ", ".join(missing)
-                + " (Alpaca needs APCA_API_KEY_ID / APCA_API_SECRET_KEY, Yahoo yfinance)"
-            )
+    try:
+        use = choose_referees(args.referees, have)
+    except ValueError as exc:
+        parser.error(f"--referees: {exc}")
     if not use:
         print("error: no referee: set the Alpaca keys or install yfinance", file=sys.stderr)
         return 2

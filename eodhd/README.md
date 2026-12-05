@@ -262,12 +262,17 @@ uv run python eodhd/cli.py fix-prices --days 10 --run   # the daily step (after 
 uv run python eodhd/cli.py fix-prices --all --run       # every US pair with bars from 2016 (a sweep, ~1 h)
 uv run python eodhd/cli.py fix-prices --tickers QRVO,WTIB --out <dir>   # dry run, proposals written to <dir>
 uv run python eodhd/cli.py fix-prices --status          # offline summary, stale fixes
-uv run python eodhd/cli.py fix-prices --tickers CMRE --referees yahoo   # one referee only
+uv run python eodhd/cli.py fix-prices --tickers CMRE --referees alpaca,yahoo   # both
 ```
 
-**Referees.** By default each is used when available: Alpaca with its keys,
-Yahoo with `yfinance` installed (`eodhd/yahoo_ref.py`); without the Alpaca keys
-the checks run on Yahoo alone. A referee whose series is another security than
+**Referees.** By default the referee is Alpaca, or Yahoo (`yfinance`,
+`eodhd/yahoo_ref.py`) when the Alpaca keys are not set, so the checks go on if
+the Alpaca subscription ends. Both together (`--referees alpaca,yahoo`) are not
+the default yet: on the 2026-12-05 trial the pair made a wrong fix on days only
+Yahoo had (DRCT's OTC prints after its Nasdaq exit, bouncing between 0.051 and
+0.12, rescaled 4.8 years of its adjusted history by 0.425) and dropped fixes
+Alpaca alone makes on 38 of 172 pairs, none of it audited yet. A referee whose
+series is another security than
 EODHD's is left out for that ticker. With both, the rules below run against
 their consensus: a day both have counts only where they agree (as-traded closes,
 and the adjusted move since the previous day they share, within 5%) and takes
